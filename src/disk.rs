@@ -31,11 +31,16 @@ pub fn digest(b: &[u8]) -> String {
     blake3::hash(b).to_hex().to_string()
 }
 pub fn read_checked(path: &Path, h: &str, len: u64) -> Result<Vec<u8>> {
-    let mut d = vec![0; len as usize];
-    let mut f = File::open(path)?;
-    f.read_exact(&mut d)?;
-    ensure!(f.read(&mut [0])? == 0 && digest(&d) == h, "bad chunk {h}");
+    let mut d = Vec::new();
+    read_into(path, h, len, &mut d)?;
     Ok(d)
+}
+pub fn read_into(path: &Path, h: &str, len: u64, d: &mut Vec<u8>) -> Result<()> {
+    d.resize(len as usize, 0);
+    let mut f = File::open(path)?;
+    f.read_exact(d)?;
+    ensure!(f.read(&mut [0])? == 0 && digest(d) == h, "bad chunk {h}");
+    Ok(())
 }
 pub fn object(root: &Path, h: &str) -> Result<PathBuf> {
     ensure!(

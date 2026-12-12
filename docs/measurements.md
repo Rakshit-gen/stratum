@@ -1,61 +1,83 @@
 # Local measurements
 
-## Durable checkpoint and warm restore
+Apple M4, macOS 27.2.1, Python 3.14.7, PyTorch 2.15.0. Release Rust build
+with fault hooks disabled. Two Gloo processes, one PyTorch CPU thread each.
 
-`make bench` on an Apple M4, macOS 27.2.1, Python 3.14.7, PyTorch 2.15.0,
-release Rust build with fault hooks disabled. Two Gloo processes, one PyTorch
-CPU thread each. [Raw samples](../bench/apple-m4.json) are pairs of save and
-restore times in milliseconds.
+## Durable publication and warm restore
 
-| Engine | Median durable save | Median warm restore |
-| --- | ---: | ---: |
-| Stratum | 30.93 ms | 29.33 ms |
-| PyTorch DCP | 30.58 ms | 17.21 ms |
+| Workload | Engine | Median save | Median restore |
+| --- | --- | ---: | ---: |
+| [Flat](../bench/apple-m4-flat.json) | Stratum | 29.72 ms | 27.34 ms |
+| Flat | PyTorch DCP | 30.80 ms | 16.02 ms |
+| [Columns to rows](../bench/apple-m4-reshard.json) | Stratum | 29.83 ms | 29.83 ms |
+| Columns to rows | PyTorch DCP | 23.89 ms | 18.20 ms |
 
-Each rank has three FP32 arrays of 2,097,152 elements each. That gives 48 MiB
-total for a weight and two moments. Both engines see the same seeded random
-values and equal contiguous shards. DCP uses DTensor with Shard(0). Stratum
-uses 4 MiB chunks. Each iteration starts with a fresh synced directory so there
-are no hits from earlier checkpoints. Tensor allocation and layout setup are
-outside the timer. Restore goes into preallocated local storage. The benchmark
-checks every restored value after timing.
+Run `make bench` and `make bench-reshard`. Raw samples are pairs of save and
+restore times in milliseconds. Each command uses one warmup and five measured
+iterations, alternating engine order. Take the slower rank for each phase,
+then the median. The [first flat run](../bench/apple-m4.json) predates packed
+shards and remains available for comparison.
 
-Both paths wait for synced data, atomic metadata publication, directory fsync
-and a final barrier. The DCP writer uses sync_files and adds directory fsync
-before and after finish. A reported fsync fallback fails the run. Stratum's
-timing includes begin, staging, receipts and commit. This measures elapsed time
-through publication, including coordination. It says nothing about training
-stall when copies overlap compute. Both paths use ordinary fsync, with no claim
-about device caches surviving loss of power.
+Each rank owns 24 MiB of FP32 data split evenly across a weight and two
+moments. Both engines see identical seeded values. The flat test keeps equal
+contiguous partitions. The second test saves three 2048 by 2048 matrices by
+columns and restores by rows. DCP uses DTensor with Shard(1) then Shard(0).
+Stratum uses rectangular origins and 4 MiB chunks. A separate Gloo all-to-all
+exchanges reference slices after the timer stops and checks every value.
 
-One warmup, five measured iterations, alternating order. Take the slower rank
-for each phase, then the median. The 0.35 ms save difference is smaller than
-run-to-run noise. Warm restore was slower in every pair. Stratum checks BLAKE3
-and copies out of a scratch buffer on every read. These are candidates for
-profiling. This test doesn't isolate their costs. The filesystem cache was
-warm and the topology stayed fixed. An earlier development run overlapped
-fuzzing and included a 106.58 ms Stratum restore. The table uses a separate
-run after the fuzzer and training tests exited.
+The directory is fresh and synced before timing. Tensor allocation and
+layout setup are outside the timer. Both paths wait for synced data, atomic
+metadata publication, directory fsync and a final barrier. The DCP writer
+uses sync_files and adds directory fsync before and after finish. A reported
+fsync fallback fails the run. Stratum includes begin, staging, receipts and
+default commit. An optional precommit payload scrub costs an extra read and
+was disabled. Both use ordinary fsync. This measures elapsed time through
+publication. It says nothing about training stall with overlapping compute.
+
+DCP restored faster on both layouts and saved faster on the matrix run.
+For the matrix restore, Stratum's first rank copied 6,144 row segments from
+six verified chunks. Chunk boundaries happened to align with the new row
+split. The reader verified exactly 24 MiB to return 24 MiB. Hashing, scratch
+copies and planning all contribute to the read path. The timing doesn't
+separate their costs. Five warm trials on a laptop give a local baseline.
+
+## A deliberately awkward read
+
+`make bench-window` saves a 1 GiB logical tensor built from two alternating
+4 MiB CPU buffers. Every logical byte goes through the snapshot queue.
+Deduplication leaves 8 MiB of unique payload and a 27,767 byte manifest.
+An 8 KiB request straddling the middle boundary verified 8 MiB, a 1024-fold
+read amplification. Saving large chunks reduces file count but can make
+small reads expensive.
+
+[Process high-water RSS](../bench/apple-m4-window.json) went from 225,280,000
+to 242,827,264 bytes across save, commit and restore. The difference includes
+allocator and runtime effects. The input intentionally repeats and doesn't
+represent a dense 1 GiB training allocation. This is a bounded staging and
+deduplication exercise. Real model compression depends on repeated content.
 
 ## Correctness
 
-- `make test` passed the dense planner property test and ten integration tests.
-  The matrix fixture writes column ranges with 1, 4 and 9 logical writers and
-  restores flat ranges with 1, 2, 6 and 39 logical readers. These are serial
-  layout checks. The crash tests use separate processes, including a writer
-  paused between data sync and receipt publication while GC tries to run.
-- The training test uses real process groups. Two workers train a 23-feature
-  linear regressor with sharded FP64 weights. They sum partial predictions
-  using Gloo, save at step 5 and continue to 12. Three fresh workers restore
-  step 5 and repeat the remaining updates. Each reads only its own ranges from
-  the uninterrupted step-12 reference. Maximum absolute weight difference was
-  1.11e-16. Both Adam moments and the step scalar passed the same comparison
-  with absolute and relative tolerance 1e-12. Changing reduction order can
-  change low bits. The inputs are deterministic functions of step and column.
-- `make fuzz` completed 100,000 libFuzzer executions with seed 42. It checks
-  range continuity, destination offsets and source bounds near zero and the
-  upper u64 limit. The AddressSanitizer build stalled at startup here. The
-  completed run used coverage instrumentation without a sanitizer.
+- `PROPTEST_CASES=3000 make test` passed two randomized dense-oracle checks,
+  a seek near the end of a virtual 1 PiB tensor and 16 integration tests.
+  The virtual test checks arithmetic without allocating the tensor. The
+  integration suite includes process death on both sides of a rank change,
+  a same-length corruption before commit, and GC while a writer is paused.
+- Two Gloo workers train an 11 by 23 FP64 linear layer by input columns. They
+  sum partial predictions, save at step 5 and continue to 12. Three new
+  workers restore step 5 by output rows and repeat the remaining updates.
+  Each reads its ranges from the uninterrupted step-12 reference. Maximum
+  absolute weight difference was 1.11e-16. Adam moments and step passed with
+  absolute and relative tolerance 1e-12. Inputs depend only on step and
+  column. Different reduction orders can change low bits.
+- A separate compatibility check built commit `c604f5c`, saved a flat 9 by 7
+  tensor, then used the new reader to verify it, run GC and restore a 5 by 3
+  rectangle starting at (2, 1). All values matched.
+- `make fuzz` completed 100,000 libFuzzer executions with seed 42, covering
+  flat intervals near the u64 limit and rectangular intersections checked
+  against independent coordinate arithmetic. The AddressSanitizer build
+  stalled at startup here. The completed run used coverage instrumentation
+  without a sanitizer.
 
-No simulated or physical GPU runs. No multi-host, sustained throughput,
-large-model memory, or power-loss measurements.
+No simulated or physical GPU runs. No multi-host, sustained throughput or
+power-loss measurements.

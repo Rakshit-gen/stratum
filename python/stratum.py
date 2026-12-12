@@ -1,4 +1,4 @@
-"""CPU tensors. Each view is (logical name, global element offset, local tensor)."""
+"""CPU views are (name, flat offset or N-D origin, contiguous local tensor)."""
 
 import ctypes as C
 import json
@@ -32,7 +32,12 @@ def _view(name, start, t):
         or t.is_quantized
     ):
         raise ValueError("expected a contiguous, dense CPU tensor")
+    geometry = {}
+    if isinstance(start, (tuple, list)):
+        geometry = {"origin": list(start), "shape": list(t.shape)}
+        start = 0
     return {
+        **geometry,
         "name": name,
         "start": start,
         "ptr": t.data_ptr(),
@@ -64,7 +69,7 @@ class Store:
     def begin(self, world, schema, chunk=4 << 20):
         return self._call("begin", world=world, schema=schema, chunk=chunk)
 
-    def snapshot(self, epoch, rank, views):
+    def snapshot(self, epoch, rank, views, *, attempt=0):
         # Hold references even if the caller supplied a generator.
         keep = tuple(views)
         desc = [_view(*v) for v in keep]
@@ -77,6 +82,7 @@ class Store:
                     lambda: staged.set_result(None),
                     epoch=epoch,
                     rank=rank,
+                    attempt=attempt,
                     views=desc,
                 )
             except BaseException as exc:
@@ -94,12 +100,18 @@ class Store:
         keep = tuple(views)
         desc = [_view(*v) for v in keep]
         try:
-            self._call("restore", epoch=epoch, views=desc)
+            return self._call("restore", epoch=epoch, views=desc)
         finally:
             torch.autograd.graph.increment_version([t for _, _, t in keep])
 
-    def commit(self, epoch):
-        self._call("commit", epoch=epoch)
+    def progress(self, epoch, *, scrub=False):
+        return self._call("progress", epoch=epoch, scrub=scrub)
+
+    def replace(self, epoch, rank, expected):
+        return self._call("replace", epoch=epoch, rank=rank, expected=expected)
+
+    def commit(self, epoch, *, scrub=False):
+        self._call("commit", epoch=epoch, scrub=scrub)
 
     def abort(self, epoch):
         self._call("abort", epoch=epoch)

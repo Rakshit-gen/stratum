@@ -1,5 +1,6 @@
 """End-to-end durable publication and warm restore, two CPU ranks."""
 
+import argparse
 import json
 import os
 import statistics
@@ -17,7 +18,7 @@ from torch.distributed.tensor import DTensor, Shard
 
 WORLD, LOCAL, REPEATS = 2, 2**21, 5
 KEYS = ["weight", "exp_avg", "exp_avg_sq"]
-SCHEMA = {k: {"dtype": "float32", "shape": [WORLD * LOCAL]} for k in KEYS}
+SIDE = 2048
 
 
 def sync_dir(path):
@@ -35,7 +36,11 @@ class DurableWriter(dcp.FileSystemWriter):
         sync_dir(self.path)
 
 
-def worker(rank, root, url):
+def worker(rank, root, url, reshard):
+    half = SIDE // WORLD
+    shape = [SIDE, SIDE] if reshard else [WORLD * LOCAL]
+    schema = {k: {"dtype": "float32", "shape": shape} for k in KEYS}
+    read_stats = None
     warnings.filterwarnings("error", message=".*fsync not supported.*")
     torch.set_num_threads(1)
     dist.init_process_group("gloo", init_method=url, rank=rank, world_size=WORLD)
@@ -44,25 +49,35 @@ def worker(rank, root, url):
     for i in range(REPEATS + 1):
         torch.manual_seed(i * WORLD + rank)
         source = {k: torch.randn(LOCAL) for k in KEYS}
+        if reshard:
+            source = {k: v.view(SIDE, half) for k, v in source.items()}
         for engine in list(samples) if i % 2 else list(reversed(samples)):
             path = root / f"{engine}-{i}"
-            dest = {k: torch.empty_like(v) for k, v in source.items()}
+            dest = {
+                k: torch.empty(half, SIDE) if reshard else torch.empty_like(v)
+                for k, v in source.items()
+            }
             if rank == 0:
                 path.mkdir()
                 sync_dir(root)
 
-            def dtensors(items):
+            def dtensors(items, axis):
                 return {
-                    k: DTensor.from_local(v, mesh, [Shard(0)]) for k, v in items.items()
+                    k: DTensor.from_local(v, mesh, [Shard(axis)])
+                    for k, v in items.items()
                 }
 
-            def views(items):
-                return [(k, rank * LOCAL, v) for k, v in items.items()]
+            def views(items, axis):
+                origin = (0, rank * half) if axis == 1 else (rank * half, 0)
+                return [
+                    (k, origin if reshard else rank * LOCAL, v)
+                    for k, v in items.items()
+                ]
 
             if engine == "dcp":
-                src, dst = dtensors(source), dtensors(dest)
+                src, dst = dtensors(source, int(reshard)), dtensors(dest, 0)
             else:
-                src, dst = views(source), views(dest)
+                src, dst = views(source, int(reshard)), views(dest, 0)
                 store = Store(path)
             dist.barrier()
             start = time.perf_counter()
@@ -70,7 +85,7 @@ def worker(rank, root, url):
                 dcp.save(src, storage_writer=DurableWriter(path, sync_files=True))
             else:
                 if rank == 0:
-                    assert store.begin(WORLD, SCHEMA) == 1
+                    assert store.begin(WORLD, schema) == 1
                 dist.barrier()
                 store.snapshot(1, rank, src).prepared.result()
                 dist.barrier()
@@ -81,7 +96,7 @@ def worker(rank, root, url):
             if engine == "dcp":
                 dcp.load(dst, storage_reader=dcp.FileSystemReader(path))
             else:
-                store.restore(1, dst)
+                read_stats = store.restore(1, dst)
             dist.barrier()
             loaded = time.perf_counter()
             elapsed = (
@@ -89,7 +104,18 @@ def worker(rank, root, url):
                 * 1000
             )
             dist.all_reduce(elapsed, op=dist.ReduceOp.MAX)
-            assert all(torch.equal(dest[k], source[k]) for k in KEYS)
+            if reshard:
+                # Send each owner's row band to its new rank, independently
+                # of either checkpoint implementation. Outside timed sections.
+                for key in KEYS:
+                    received = torch.empty_like(source[key])
+                    dist.all_to_all_single(received, source[key])
+                    for owner, band in enumerate(received.chunk(WORLD, dim=0)):
+                        assert torch.equal(
+                            dest[key][:, owner * half : (owner + 1) * half], band
+                        )
+            else:
+                assert all(torch.equal(dest[k], source[k]) for k in KEYS)
             if i:
                 samples[engine].append(elapsed.tolist())
     if rank == 0:
@@ -98,6 +124,8 @@ def worker(rank, root, url):
                 {
                     "torch": torch.__version__,
                     "ranks": WORLD,
+                    "layout": "columns_to_rows" if reshard else "flat",
+                    "stratum_rank0_reads": read_stats,
                     "bytes": LOCAL * 12 * WORLD,
                     "samples_ms": samples,
                     "median_ms": {
@@ -111,6 +139,9 @@ def worker(rank, root, url):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--reshard", action="store_true")
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory(dir=".") as tmp:
         root = Path(tmp).resolve()
-        mp.spawn(worker, (root, (root / "init").as_uri()), nprocs=WORLD)
+        mp.spawn(worker, (root, (root / "init").as_uri(), args.reshard), nprocs=WORLD)

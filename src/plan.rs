@@ -1,3 +1,4 @@
+use crate::layout::Layout;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, ops::Range};
@@ -30,12 +31,14 @@ impl Spec {
 pub struct View {
     pub name: String,
     pub start: u64,
+    pub origin: Option<Vec<u64>>,
+    pub shape: Option<Vec<u64>>,
     pub dtype: String,
     pub ptr: usize,
     pub size: usize,
 }
 impl View {
-    pub fn range(&self, s: &Schema) -> Result<Range<u64>> {
+    pub fn layout(&self, s: &Schema) -> Result<Layout> {
         let t = s.get(&self.name).context("unknown tensor")?;
         let w = t.width()?;
         ensure!(
@@ -48,10 +51,22 @@ impl View {
                 && self.ptr.checked_add(self.size).is_some(),
             "invalid buffer"
         );
+        if let (Some(origin), Some(shape)) = (&self.origin, &self.shape) {
+            let layout = Layout::tile(t, origin, shape)?;
+            ensure!(
+                self.start == 0 && layout.bytes == self.size as u64,
+                "tile size mismatch"
+            );
+            return Ok(layout);
+        }
+        ensure!(
+            self.origin.is_none() && self.shape.is_none(),
+            "missing geometry"
+        );
         let a = self.start.checked_mul(w).context("offset overflow")?;
         let b = a.checked_add(self.size as u64).context("end overflow")?;
         ensure!(b <= t.bytes()?, "outside tensor");
-        Ok(a..b)
+        Ok(Layout::flat(a..b))
     }
 }
 
@@ -61,20 +76,118 @@ pub struct Block {
     pub len: u64,
     pub hash: String,
 }
-pub type Index = BTreeMap<String, Vec<Block>>;
+#[derive(Serialize, Deserialize)]
+pub struct Tile {
+    pub origin: Vec<u64>,
+    pub shape: Vec<u64>,
+    pub blocks: Vec<Block>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Partition {
+    Flat(Vec<Block>),
+    Packed { tiles: Vec<Tile> },
+}
+
+pub type Index = BTreeMap<String, Partition>;
 pub const MAX: u64 = 16 << 20;
+
+impl Partition {
+    pub fn merge(&mut self, other: Self) -> Result<()> {
+        match (self, other) {
+            (Self::Flat(a), Self::Flat(b)) => a.extend(b),
+            (Self::Packed { tiles: a }, Self::Packed { tiles: b }) => a.extend(b),
+            _ => anyhow::bail!("mixed flat and rectangular shards of one tensor"),
+        }
+        Ok(())
+    }
+    pub fn sort(&mut self) {
+        match self {
+            Self::Flat(v) => v.sort_unstable_by_key(|b| b.start),
+            Self::Packed { tiles } => tiles.sort_unstable_by(|a, b| a.origin.cmp(&b.origin)),
+        }
+    }
+    pub fn blocks(&self) -> impl Iterator<Item = &Block> {
+        let (flat, tiles): (&[Block], &[Tile]) = match self {
+            Self::Flat(v) => (v, &[]),
+            Self::Packed { tiles } => (&[], tiles),
+        };
+        flat.iter().chain(tiles.iter().flat_map(|t| &t.blocks))
+    }
+}
+
+pub fn insert(index: &mut Index, name: String, part: Partition) -> Result<()> {
+    use std::collections::btree_map::Entry;
+    match index.entry(name) {
+        Entry::Occupied(mut e) => e.get_mut().merge(part),
+        Entry::Vacant(e) => {
+            e.insert(part);
+            Ok(())
+        }
+    }
+}
+
+fn coverage(name: &str, blocks: &[Block], bytes: u64, width: u64) -> Result<()> {
+    let mut next = 0;
+    for b in blocks {
+        ensure!(
+            b.start == next && (1..=MAX).contains(&b.len) && b.len % width == 0,
+            "invalid coverage for {name} at {next}"
+        );
+        next = next.checked_add(b.len).context("range overflow")?;
+    }
+    ensure!(next == bytes, "incomplete {name}");
+    Ok(())
+}
+
+fn tiles_cover(name: &str, t: &Spec, tiles: &[Tile]) -> Result<()> {
+    let mut bytes = 0u64;
+    for tile in tiles {
+        let local = Layout::tile(t, &tile.origin, &tile.shape)?;
+        ensure!(local.bytes > 0, "empty tile in manifest");
+        coverage(name, &tile.blocks, local.bytes, t.width()?)?;
+        bytes = bytes.checked_add(local.bytes).context("volume overflow")?;
+    }
+    ensure!(bytes == t.bytes()?, "incomplete coverage for {name}");
+    if tiles.len() < 2 {
+        return Ok(());
+    }
+    // Sweep the axis with the most distinct starts to prune disjoint pairs.
+    let axis = (0..t.shape.len())
+        .max_by_key(|&i| {
+            tiles
+                .iter()
+                .map(|a| a.origin[i])
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+        })
+        .context("overlapping scalars")?;
+    let mut sorted: Vec<_> = tiles.iter().collect();
+    sorted.sort_unstable_by_key(|a| a.origin[axis]);
+    for (i, a) in sorted.iter().enumerate() {
+        for b in &sorted[i + 1..] {
+            if b.origin[axis] >= a.origin[axis] + a.shape[axis] {
+                break;
+            }
+            ensure!(
+                (0..t.shape.len()).any(|j| a.origin[j] + a.shape[j] <= b.origin[j]
+                    || b.origin[j] + b.shape[j] <= a.origin[j]),
+                "overlapping coverage for {name}"
+            );
+        }
+    }
+    Ok(())
+}
+
 pub fn validate(s: &Schema, index: &Index) -> Result<()> {
     ensure!(index.keys().all(|k| s.contains_key(k)), "extra tensor");
     for (name, t) in s {
-        let mut next = 0;
-        for b in index.get(name).into_iter().flatten() {
-            ensure!(
-                b.start == next && (1..=MAX).contains(&b.len) && b.len % t.width()? == 0,
-                "invalid coverage for {name} at {next}"
-            );
-            next = next.checked_add(b.len).context("range overflow")?;
+        match index.get(name) {
+            Some(Partition::Flat(v)) => coverage(name, v, t.bytes()?, t.width()?)?,
+            Some(Partition::Packed { tiles }) => tiles_cover(name, t, tiles)?,
+            None => ensure!(t.bytes()? == 0, "incomplete {name}"),
         }
-        ensure!(next == t.bytes()?, "incomplete {name}");
     }
     Ok(())
 }

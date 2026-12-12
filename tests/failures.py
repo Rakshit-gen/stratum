@@ -29,6 +29,8 @@ def child():
         store._call(op, epoch=1, rank=0, views=[view])
         if op == "restore":
             assert data.raw[:32] == bytes(range(32))
+    elif op == "replace":
+        store.replace(1, 0, expected=0)
     elif op == "commit":
         try:
             store.commit(1)
@@ -74,6 +76,139 @@ class Failures(unittest.TestCase):
 
     def run_child(self, op, fault=""):
         self.assertEqual(self.spawn(op, fault).wait(15), 77 if fault else 0)
+
+    def test_corruption_before_commit(self):
+        import torch
+
+        e = self.s.begin(2, SCHEMA, 16)
+        x = torch.arange(32, dtype=torch.uint8)
+        for r in range(2):
+            self.s.snapshot(
+                e, r, [("x", r * 16, x[16 * r : 16 * r + 16])]
+            ).prepared.result()
+        block = next(
+            f
+            for f in self.root.glob("?" * 64)
+            if f.read_bytes() == bytes(range(16, 32))
+        )
+        block.write_bytes(bytes(16))
+        with self.assertRaisesRegex(RuntimeError, "bad chunk"):
+            self.s.commit(e, scrub=True)
+        self.assertFalse(self.s.status()["retained"])
+        report = self.s.progress(e, scrub=True)
+        self.assertEqual(report["prepared"], [0])
+        self.assertIn("bad chunk", report["damaged"]["1"])
+        attempt = self.s.replace(e, 1, expected=0)
+        self.s.gc()
+        self.s.snapshot(e, 1, [("x", 16, x[16:])], attempt=attempt).prepared.result()
+        self.s.commit(e, scrub=True)
+        self.s.verify(e)
+        dest = torch.empty_like(x)
+        self.s.restore(e, [("x", 0, dest)])
+        self.assertTrue(torch.equal(x, dest))
+
+    def test_replacement_crash_boundaries(self):
+        import torch
+
+        self.run_child("prepare")
+        self.run_child("replace", "before_catalog")
+        self.assertEqual(self.s.progress(1)["prepared"], [0])
+        self.run_child("replace", "after_catalog")
+        self.assertEqual(
+            self.s.progress(1),
+            {"world": 1, "attempts": {"0": 1}, "prepared": [], "damaged": {}},
+        )
+        with self.assertRaisesRegex(RuntimeError, "stale rank"):
+            self.s.replace(1, 0, expected=0)
+        with self.assertRaisesRegex(RuntimeError, "stale rank"):
+            self.s.snapshot(1, 0, []).prepared.result()
+        self.s.gc()
+        self.assertEqual(len(list(self.root.glob("?" * 64))), 0)
+        x = torch.arange(32, dtype=torch.uint8)
+        self.s.snapshot(1, 0, [("x", 0, x)], attempt=1).prepared.result()
+        self.s.commit(1)
+        self.run_child("restore")
+
+    def test_replacement_keeps_other_ranks(self):
+        import torch
+
+        e = self.s.begin(2, SCHEMA, 16)
+        x = torch.arange(32, dtype=torch.uint8)
+        for r in range(2):
+            self.s.snapshot(
+                e, r, [("x", 16 * r, x[16 * r : 16 * (r + 1)])]
+            ).prepared.result()
+        token = self.s.replace(e, 1, expected=0)
+        self.assertEqual(self.s.progress(e)["prepared"], [0])
+        with self.assertRaises(RuntimeError):
+            self.s.commit(e)
+        self.s.gc()
+        x[16:] = 90
+        self.s.snapshot(e, 1, [("x", 16, x[16:])], attempt=token).prepared.result()
+        self.s.commit(e)
+        self.s.gc()
+        out = torch.empty_like(x)
+        self.s.restore(e, [("x", 0, out)])
+        self.assertTrue(torch.equal(out, x))
+
+    def test_rectangles_and_flat_ranges(self):
+        import torch
+
+        x = torch.arange(7 * 11 * 13, dtype=torch.int32).view(7, 11, 13)
+        schema = {"x": {"shape": list(x.shape), "dtype": "int32"}}
+        for flat in [True, False]:
+            e = self.s.begin(3, schema, 64)
+            for r in range(3):
+                a, b = 11 * r // 3, 11 * (r + 1) // 3
+                lo, hi = x.numel() * r // 3, x.numel() * (r + 1) // 3
+                part = (
+                    (lo, x.flatten()[lo:hi])
+                    if flat
+                    else ((0, a, 0), x[:, a:b, :].contiguous())
+                )
+                self.s.snapshot(e, r, [("x", *part)]).prepared.result()
+            self.s.commit(e)
+            self.s.gc()
+            self.s.verify(e)
+            for origin, want in [
+                (53, x.flatten()[53:423]),
+                ((1, 2, 3), x[1:6, 2:10, 3:11]),
+                ((0, 0, 0), x),
+                ((7, 0, 0), x[:0]),
+            ]:
+                out = torch.empty(want.shape, dtype=x.dtype)
+                stats = self.s.restore(e, [("x", origin, out)])
+                self.assertTrue(torch.equal(out, want))
+                self.assertEqual(stats["useful_bytes"], out.numel() * 4)
+                self.assertLessEqual(stats["verified_bytes"], x.numel() * 4)
+
+    def test_rectangles_reject_overlap_with_equal_volume(self):
+        import torch
+
+        e = self.s.begin(1, {"x": {"shape": [4, 4], "dtype": "float32"}})
+        x = torch.zeros(4, 2)
+        self.s.snapshot(e, 0, [("x", (0, 0), x), ("x", (0, 1), x)]).prepared.result()
+        with self.assertRaisesRegex(RuntimeError, "overlapping"):
+            self.s.commit(e)
+
+    def test_restore_preflight_and_read_amplification(self):
+        import torch
+
+        e = self.s.begin(1, {"x": {"shape": [64, 8], "dtype": "float32"}})
+        x = torch.arange(512, dtype=torch.float32).view(64, 8)
+        self.s.snapshot(e, 0, [("x", (0, 0), x)]).prepared.result()
+        self.s.commit(e)
+        y = torch.zeros(64, 1)
+        for second in [("x", 0, y), ("x", (0, 8), y.clone()), ("x", (0,), y.clone())]:
+            with self.assertRaises(RuntimeError):
+                self.s.restore(e, [("x", (0, 2), y), second])
+            self.assertEqual(y.count_nonzero().item(), 0)
+        stats = self.s.restore(e, [("x", (0, 2), y)])
+        self.assertEqual(
+            stats,
+            {"useful_bytes": 256, "verified_bytes": 2048, "reads": 1, "copies": 64},
+        )
+        self.assertTrue(torch.equal(y, x[:, 2:3]))
 
     def test_partial_and_orphan(self):
         for point in ("partial_chunk", "before_receipt"):

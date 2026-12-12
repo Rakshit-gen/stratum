@@ -19,6 +19,8 @@ python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
 make test
 make bench
+make bench-reshard
+make bench-window
 # Optional, with a nightly Rust toolchain
 cargo install cargo-fuzz --locked --root target/fuzz-tools
 make fuzz
@@ -68,15 +70,70 @@ weight = torch.empty(hi - lo)
 store.restore(epoch, [("layer.weight", lo, weight)])
 ```
 
-Offsets count elements in the flattened global tensor. For a column partition,
-pass one contiguous run per row. A replicated scalar has shape `[]`. Save it
-on one rank and request it wherever needed. Empty ranks still prepare.
-See [training.py](tests/training.py) for a complete sharded Adam example.
+## Switching the partition axis
+
+An integer offset counts elements in flattened global order. A tuple gives the
+origin of a rectangular shard. Its extents come from the local tensor shape.
+For example, take an 11 by 23 parameter. Two writers own columns 0 through 10
+and 11 through 22. On restart, rank 1 of three needs rows 3
+through 6 from both writers.
+
+```python
+# Each writer has its own contiguous weight and moments, shaped [11, 11]
+# or [11, 12]. The coordinator declared [11, 23] for each name.
+origin = (0, 0 if rank == 0 else 11)
+parts = [(name, origin, tensor) for name, tensor in local_state.items()]
+job = store.snapshot(epoch, rank, parts)
+job.prepared.result()
+# Coordinate commit as above. In the new three-rank group, rank 1 can do
+weight = torch.empty(4, 23)
+stats = store.restore(epoch, [("layer.weight", (3, 0), weight)])
+```
+
+The planner intersects packed rows in global order. A chunk may cross many
+rows. The reader keeps its verified bytes while scattering adjacent runs and
+returns the number of reads, copies, verified bytes and useful bytes. The last
+two numbers reveal how much extra data a narrow request costs.
+
+A tensor can be saved flat and read as rectangles, or vice versa. Within one
+save, pick a single convention per tensor. A replicated scalar has shape
+`[]`. Save it on one rank and read it wherever needed. Empty ranks still
+prepare. [The Gloo test](tests/training.py) switches axes for the weights
+and both Adam moments, then checks the remaining optimizer updates.
+
+## Replacing one worker
+
+After a coordinator restart, inspect `status()` for the committed epoch first.
+For an active epoch, `progress(epoch)` checks receipt metadata. Add
+`scrub=True` to read all prepared chunks and identify damaged ranks. Rank keys
+in the attempts and damaged maps are strings. Attempt zero is implicit.
+
+```python
+report = store.progress(epoch, scrub=True)
+# The coordinator has determined that rank 1 needs a replacement.
+expected = report["attempts"].get("1", 0)
+token = store.replace(epoch, rank=1, expected=expected)
+# Send this token to the replacement along with the epoch.
+store.snapshot(epoch, 1, recovered_parts, attempt=token).prepared.result()
+# Once all ranks have prepared, optionally verify payloads before publication.
+store.commit(epoch, scrub=True)
+```
+
+The old rank loses its right to prepare. Other ranks keep their receipts.
+A competing replacement with the old attempt fails. A crash during replacement
+leaves either the prior attempt or its successor visible. Recheck progress
+before sending work. A replacement must reproduce the same step. If it cannot,
+abort the epoch and start over.
+
+If a chunk is damaged, fence every affected rank and run `gc()` before retrying.
+A retained checkpoint may still pin the bad object. In that case GC preserves
+it and a deduplication hit fails verification. Recover from a good copy before
+reusing the store. A scrub reports corruption and never silently overwrites it.
 
 ## What happens on disk
 
 - The coordinator declares the complete schema. Starting a new epoch cancels
-  the previous uncommitted cohort. Use a fresh epoch after replacing a worker.
+  the previous uncommitted cohort. Use replace to retry a single rank.
 - Each rank copies and hashes blocks, normally 4 MiB apiece. A single-slot
   channel feeds a disk thread. At most three payload blocks are in flight per
   snapshot, plus one scratch block when checking a deduplication hit. A slow
@@ -84,8 +141,8 @@ See [training.py](tests/training.py) for a complete sharded Adam example.
 - New blocks are synced and hard-linked under their BLAKE3 digest. A rank
   syncs the directory before publishing its checksummed receipt. The coordinator
   checks all receipts, exact coverage and file lengths, then syncs a manifest
-  and atomically replaces the catalog. Commit trusts the hashes calculated at
-  prepare. Call `verify(epoch)` for a full scrub.
+  and atomically replaces the catalog. The default commit checks lengths and trusts
+  hashes calculated at prepare. Call `verify(epoch)` to scrub a retained epoch.
 - Restore binary-searches each requested start, verifies each intersecting
   block and copies the overlap straight into the destination. Payload scratch
   is one block. A late error can leave earlier ranges filled. Discard the
@@ -111,6 +168,9 @@ forward. Keep restore destinations exclusive, disjoint and outside any active
 autograd graph. The C ABI trusts local pointers. Never feed it external JSON.
 The binding handles tensors only. Save application counters, RNG state and
 sampler positions explicitly when needed. No automatic FSDP layout conversion.
+
+Use the same engine version across processes. Existing flat manifests remain
+readable. Older writers do not understand attempts or packed shards.
 
 Every reader loads the global metadata index. Tiny runs inflate it, repeated
 views can reread a block, and shifting shard boundaries can reduce deduplication.

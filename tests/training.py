@@ -8,9 +8,9 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 from stratum import Store
 
-N = 23
+N, OUT = 23, 11
 SLOTS = ["exp_avg", "exp_avg_sq"]
-SCHEMA = {k: {"shape": [N], "dtype": "float64"} for k in ["weight", *SLOTS]}
+SCHEMA = {k: {"shape": [OUT, N], "dtype": "float64"} for k in ["weight", *SLOTS]}
 SCHEMA["step"] = {"shape": [], "dtype": "float32"}
 
 
@@ -18,14 +18,21 @@ def worker(rank, world, path, rendezvous):
     torch.set_num_threads(1)
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=world)
     store = Store(path)
-    start, end = rank * N // world, (rank + 1) * N // world
-    columns = torch.arange(start, end, dtype=torch.float64)
-    weight = torch.nn.Parameter(columns / N)
+    # Save input columns. Resume on output rows, so neither the layout
+    # nor the reduction performed by the forward pass survives restart.
+    left, right = (rank * N // world, (rank + 1) * N // world) if world == 2 else (0, N)
+    top, bottom = (
+        (0, OUT) if world == 2 else (rank * OUT // world, (rank + 1) * OUT // world)
+    )
+    columns = torch.arange(left, right, dtype=torch.float64)
+    outputs = torch.arange(top, bottom, dtype=torch.float64)
+    origin = (top, left)
+    weight = torch.nn.Parameter((outputs[:, None] + columns) / N)
     opt = torch.optim.Adam([weight], lr=0.01, foreach=False)
     state = opt.state[weight]
 
     def views(w, slots):
-        return [("weight", start, w)] + [(k, start, slots[k]) for k in SLOTS]
+        return [("weight", origin, w)] + [(k, origin, slots[k]) for k in SLOTS]
 
     def save(epoch):
         if rank == 0:
@@ -53,12 +60,15 @@ def worker(rank, world, path, rendezvous):
         opt.zero_grad()
         rows = torch.arange(8, dtype=torch.float64) + step * 8
         x = torch.cos((rows[:, None] + 1) * (columns + 1) / 17)
-        local = x @ weight
-        total = local.detach().clone()
-        dist.all_reduce(total)
-        # d(sum of partial logits)/d(local logit) = 1.
-        prediction = total + (local - local.detach())
-        loss = (prediction - torch.sin(rows)).square().mean()
+        local = x @ weight.T
+        if world == 2:
+            total = local.detach().clone()
+            dist.all_reduce(total)
+            prediction = total + (local - local.detach())
+        else:
+            prediction = local
+        target = torch.sin(rows[:, None] + outputs)
+        loss = (prediction - target).square().sum() / (len(rows) * OUT)
         loss.backward()
         opt.step()
         if world == 2 and step == 4:
@@ -86,4 +96,4 @@ if __name__ == "__main__":
         for n in (2, 3):
             url = (Path(tmp) / f"init-{n}").as_uri()
             mp.spawn(worker, (n, directory, url), nprocs=n)
-    print("PASS 2 -> 3, Adam step 5 -> 12")
+    print("PASS 2 column shards -> 3 row shards, Adam step 5 -> 12")

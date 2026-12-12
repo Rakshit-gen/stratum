@@ -1,0 +1,13 @@
+{
+  "logical_bytes": 1073741824,
+  "unique_payload_bytes": 8388608,
+  "manifest_bytes": 27767,
+  "rss_high_water_before": 225280000,
+  "rss_high_water_after": 242827264,
+  "read": {
+    "copies": 2,
+    "reads": 2,
+    "useful_bytes": 8192,
+    "verified_bytes": 8388608
+  }
+}
