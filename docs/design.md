@@ -96,3 +96,64 @@ The catalog stores only nonzero rank attempts. Attempt zero uses the original
 receipt filename. Replacing a worker changes one catalog entry and leaves the
 old receipt for GC. Rewriting the receipt in place would make the same
 filename mean two different things after an uncertain coordinator exit.
+
+## Two missing objects per stripe
+
+A checksum can reject a bad shard, but it cannot tell a restarted job how
+to replace it. The next step is optional P and Q redundancy at commit. This
+uses the same directory and survives individual file loss. A failed volume
+still requires a separate backup.
+
+Invariants before implementation
+
+1. Each distinct data digest occupies exactly one position in an epoch.
+   Repeated tensors cannot turn one missing file into several erasures in
+   one stripe. P, Q and data use separate filenames even for identical bytes.
+2. An epoch declares its stripe width before prepare. A protected commit
+   verifies each input, syncs both parity objects and their directory, then
+   publishes the manifest through the existing catalog transaction.
+3. Every pair of columns in the parity check matrix must be independent.
+   Short chunks are zero extended. Decode truncates to the original length
+   and checks the original digest before exposing or replacing bytes.
+4. Ordinary restore can reconstruct a missing object without writing. Verify
+   still reports missing protection. Repair takes the exclusive lock, checks
+   every stripe before modifying files and publishes one verified object
+   at a time. Repeating an interrupted repair must converge.
+5. GC follows parity references from every retained manifest. Parity created
+   before an interrupted commit may be swept and regenerated from receipts.
+6. Encoding and recovery stream the stripe through two accumulators and a
+   scratch block. Memory for payloads must not grow with the stripe width.
+
+## Replication boundary
+
+Parity cannot recover the directory itself. A second, independently hosted
+store should be able to restore without consulting its source. Replicate a
+single committed generation at a time. Pin the source under its read lock,
+try the destination write lock without waiting, and reject an active training
+epoch at the destination. This avoids a cycle for opposing copies.
+
+The destination owns its epoch numbers. Copy and verify unique objects, sync
+their directory, install the manifest and record its canonical fingerprint
+and destination epoch in one catalog update. The fingerprint identifies a
+retry after an uncertain commit. Interrupted copies leave reusable objects
+that GC is free to remove. Never hard-link across stores, even on one disk.
+
+### Encoding details
+
+The two rows of the check matrix use data columns (1, i+1) for zero-based
+position i, then (1, 0) for P and (0, 1) for Q. Arithmetic uses GF(256)
+with reduction polynomial 0x11d. Distinct nonzero coefficients make every
+pair of columns independent. XORing the contributions of the verified
+members leaves two syndromes. Invert the missing two columns to recover the
+absent bytes. For a single loss the second unknown is known to be zero.
+The decoder uses small per-coefficient multiplication tables. A reader keeps
+a second recovered data chunk for a later request in the same restore.
+
+Membership is deterministic. Traverse the sorted tensor index and each
+partition in manifest order. Keep the first occurrence of each digest,
+stable-sort by decreasing length and divide into consecutive groups. This
+reduces padding. Updating a digest can change group membership when it
+changes deduplication or length. The pq_v1 manifest stores the width and
+two digests per group. Changing the grouping rule requires a new format.
+A degraded read currently rebuilds the membership table from the index.
+This costs metadata time for each independent recovery.

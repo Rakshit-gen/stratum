@@ -36,7 +36,10 @@ def worker(rank, world, path, rendezvous):
 
     def save(epoch):
         if rank == 0:
-            assert store.begin(world, SCHEMA, 32) == epoch
+            assert (
+                store.begin(world, SCHEMA, 32, stripe_width=6 if epoch == 1 else None)
+                == epoch
+            )
         dist.barrier()
         parts = views(weight, state)
         if rank == 0:
@@ -51,7 +54,12 @@ def worker(rank, world, path, rendezvous):
     def restore(epoch, w, slots):
         slots.update({k: torch.empty_like(w) for k in SLOTS})
         slots["step"] = torch.empty(())
-        store.restore(epoch, views(w, slots) + [("step", 0, slots["step"])])
+        reader = Store(path.parent / "replica") if epoch == 1 else store
+        stats = reader.restore(epoch, views(w, slots) + [("step", 0, slots["step"])])
+        if epoch == 1:
+            count = torch.tensor(stats.get("reconstructed", 0))
+            dist.all_reduce(count)
+            assert count.item() >= 2
 
     if world == 3:
         restore(1, weight, state)
@@ -96,4 +104,19 @@ if __name__ == "__main__":
         for n in (2, 3):
             url = (Path(tmp) / f"init-{n}").as_uri()
             mp.spawn(worker, (n, directory, url), nprocs=n)
-    print("PASS 2 column shards -> 3 row shards, Adam step 5 -> 12")
+            if n == 2:
+                replica = directory.parent / "replica"
+                replica.mkdir()
+                source = Store(directory)
+                source.replicate(1, replica)
+                source.drop(1)
+                source.gc()
+                # The restarted group has no access to the original step-5
+                # manifest. Omit two real payloads from its independent copy.
+                for f in sorted(replica.glob("?" * 64))[:2]:
+                    f.unlink()
+                report = Store(replica).audit(1)
+                assert report["damaged"] and report["repairable"]
+        assert Store(replica).repair(1) == 2
+        Store(replica).verify(1)
+    print("PASS degraded replica, 2 column shards -> 3 row shards, Adam step 5 -> 12")

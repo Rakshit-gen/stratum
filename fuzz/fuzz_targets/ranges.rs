@@ -1,5 +1,7 @@
 #![no_main]
 use libfuzzer_sys::fuzz_target;
+#[path = "../../src/codec.rs"]
+mod codec;
 
 #[allow(dead_code)]
 #[path = "../../src/layout.rs"]
@@ -12,6 +14,7 @@ use plan::{Block, plan};
 fuzz_target!(|data: &[u8]| {
     fuzz_ranges(data);
     fuzz_tiles(data);
+    fuzz_parity(data);
 });
 
 pub fn fuzz_ranges(input: &[u8]) {
@@ -82,5 +85,37 @@ fn fuzz_tiles(data: &[u8]) {
         let expected = ((y..y + h).contains(&row) && (x..x + w).contains(&col))
             .then(|| (row - y) * w + col - x);
         assert_eq!(value, expected);
+    }
+}
+
+fn fuzz_parity(data: &[u8]) {
+    let [k, a, b, tail @ ..] = data else { return };
+    let k = 1 + *k as usize % 16;
+    let mut inputs: Vec<_> = (0..k)
+        .map(|i| {
+            tail.iter()
+                .skip(i)
+                .step_by(k)
+                .take(64)
+                .copied()
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let n = inputs[0].len();
+    let mut encoder = codec::Syndromes::new(k, n);
+    for (i, d) in inputs.iter().enumerate() {
+        encoder.add(i, d);
+    }
+    inputs.extend([encoder.p, encoder.q]);
+    let mut losses = vec![*a as usize % (k + 2), *b as usize % (k + 2)];
+    losses.dedup();
+    let mut decoder = codec::Syndromes::new(k, n);
+    for (i, d) in inputs.iter().enumerate() {
+        if !losses.contains(&i) {
+            decoder.add(i, d);
+        }
+    }
+    for (&i, bytes) in losses.iter().zip(decoder.solve(&losses).unwrap()) {
+        assert_eq!(inputs[i], bytes[..inputs[i].len()]);
     }
 }

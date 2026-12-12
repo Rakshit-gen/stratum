@@ -9,18 +9,25 @@ pub struct Stats {
     verified_bytes: u64,
     reads: u64,
     copies: u64,
+    #[serde(skip_serializing_if = "zero")]
+    reconstructed: u64,
+}
+
+fn zero(n: &u64) -> bool {
+    *n == 0
 }
 
 // One verified block survives across short runs, including successive rows of
 // a column slice. No list of copy operations is materialized.
-#[derive(Default)]
-struct Reader {
+struct Reader<'a> {
+    manifest: &'a Manifest,
     hash: String,
     data: Vec<u8>,
     stats: Stats,
+    spare: Option<(String, Vec<u8>)>,
 }
 
-impl Reader {
+impl Reader<'_> {
     fn scatter(
         &mut self,
         p: &Path,
@@ -33,10 +40,25 @@ impl Reader {
             for copy in plan(blocks, range) {
                 let b = copy.block;
                 if self.hash != b.hash || self.data.len() as u64 != b.len {
-                    read_into(&object(p, &b.hash)?, &b.hash, b.len, &mut self.data)?;
+                    if let Some((_, data)) = self.spare.take_if(|(hash, _)| hash == &b.hash) {
+                        ensure!(data.len() as u64 == b.len, "reconstruction length");
+                        self.data = data;
+                        self.stats.reconstructed += 1;
+                    } else if read_available(&object(p, &b.hash)?, &b.hash, b.len, &mut self.data)?
+                    {
+                        self.stats.reads += 1;
+                        self.stats.verified_bytes += b.len;
+                    } else {
+                        self.data = Vec::new();
+                        let (data, reads, verified) =
+                            crate::protection::recover(p, self.manifest, &b.hash, &mut self.spare)?;
+                        ensure!(data.len() as u64 == b.len, "reconstruction length");
+                        self.data = data;
+                        self.stats.reads += reads;
+                        self.stats.verified_bytes += verified;
+                        self.stats.reconstructed += 1;
+                    }
                     self.hash.clone_from(&b.hash);
-                    self.stats.reads += 1;
-                    self.stats.verified_bytes += b.len;
                 }
                 let data = &self.data[copy.src];
                 let pos = offset + copy.dst;
@@ -77,7 +99,13 @@ pub fn restore(p: &Path, m: &Manifest, views: &[View]) -> Result<Stats> {
         spans.windows(2).all(|w| w[0].1 <= w[1].0),
         "aliased restore destinations"
     );
-    let mut reader = Reader::default();
+    let mut reader = Reader {
+        manifest: m,
+        hash: String::new(),
+        data: vec![],
+        stats: Stats::default(),
+        spare: None,
+    };
     for (v, dst) in views.iter().zip(layouts) {
         if dst.bytes == 0 {
             continue;

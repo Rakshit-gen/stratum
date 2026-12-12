@@ -1,6 +1,9 @@
+mod codec;
 mod disk;
 mod layout;
 mod plan;
+mod protection;
+mod replica;
 mod restore;
 use anyhow::{Context, Result, ensure};
 use disk::*;
@@ -21,6 +24,8 @@ struct Session {
     schema: Schema,
     #[serde(default)]
     attempts: BTreeMap<u32, u64>,
+    #[serde(default)]
+    stripe_width: Option<usize>,
 }
 impl Session {
     fn attempt(&self, rank: u32) -> Result<u64> {
@@ -41,11 +46,15 @@ struct Catalog {
     epoch: u64,
     active: Option<Session>,
     retained: BTreeSet<u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    imports: BTreeMap<String, u64>,
 }
 #[derive(Serialize, Deserialize)]
 struct Manifest {
     schema: Schema,
     index: Index,
+    #[serde(default)]
+    pq_v1: Option<protection::Protection>,
 }
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -54,6 +63,7 @@ enum Op {
         world: u32,
         chunk: usize,
         schema: Schema,
+        stripe_width: Option<usize>,
     },
     Prepare {
         epoch: u64,
@@ -94,7 +104,18 @@ enum Op {
         epoch: u64,
     },
     Status,
+    Audit {
+        epoch: u64,
+    },
+    Repair {
+        epoch: u64,
+    },
     Gc,
+    GcPlan,
+    Replicate {
+        epoch: u64,
+        target: PathBuf,
+    },
 }
 #[derive(Deserialize)]
 struct Request {
@@ -115,6 +136,12 @@ impl Catalog {
         ensure!(self.retained.contains(&e), "uncommitted generation");
         let m: Manifest = load(&p.join(manifest(e)))?;
         validate(&m.schema, &m.index)?;
+        for b in m.index.values().flat_map(Partition::blocks) {
+            object(p, &b.hash)?;
+        }
+        if let Some(code) = &m.pq_v1 {
+            code.validate(&m.index)?;
+        }
         Ok(m)
     }
 }
@@ -224,7 +251,12 @@ fn commit(p: &Path, e: u64, s: &Session, scrub: bool) -> Result<()> {
         blocks.sort();
     }
     validate(&s.schema, &index)?;
-    check_payload(p, &index, scrub)?;
+    let pq_v1 = if let Some(width) = s.stripe_width {
+        Some(protection::encode(p, &index, width)?)
+    } else {
+        check_payload(p, &index, scrub)?;
+        None
+    };
     // A coordinator may have died after syncing this unpublished manifest.
     let name = manifest(e);
     if p.join(&name).try_exists()? {
@@ -234,6 +266,8 @@ fn commit(p: &Path, e: u64, s: &Session, scrub: bool) -> Result<()> {
     struct Pending<'a> {
         schema: &'a Schema,
         index: Index,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pq_v1: Option<protection::Protection>,
     }
     save(
         p,
@@ -241,17 +275,21 @@ fn commit(p: &Path, e: u64, s: &Session, scrub: bool) -> Result<()> {
         &Pending {
             schema: &s.schema,
             index,
+            pq_v1,
         },
     )?;
     fault("after_manifest");
     Ok(())
 }
 
-fn collect(p: &Path, c: &Catalog) -> Result<usize> {
+fn collect(p: &Path, c: &Catalog, dry: bool) -> Result<(usize, u64)> {
     let mut live = BTreeSet::new();
     for &e in &c.retained {
         let m = c.open(p, e)?;
         live.insert(manifest(e));
+        if let Some(code) = m.pq_v1 {
+            live.extend(code.names());
+        }
         live.extend(
             m.index
                 .values()
@@ -275,8 +313,11 @@ fn collect(p: &Path, c: &Catalog) -> Result<usize> {
         }
     }
     // Persist any catalog rename observed after a previous process died.
-    sync(&File::open(p)?)?;
+    if !dry {
+        sync(&File::open(p)?)?;
+    }
     fault("marked");
+    let mut bytes = 0;
     let mut count = 0;
     for entry in fs::read_dir(p)? {
         let entry = entry?;
@@ -285,15 +326,26 @@ fn collect(p: &Path, c: &Catalog) -> Result<usize> {
         if (n.starts_with(".tmp-")
             || n.starts_with("rank-")
             || n.starts_with("manifest-")
+            || protection::is_parity(&n)
             || object(p, &n).is_ok())
             && !live.contains(n.as_ref())
         {
-            fs::remove_file(entry.path())?;
+            bytes += entry.metadata()?.len();
+            if !dry {
+                fs::remove_file(entry.path())?;
+            }
             count += 1;
         }
     }
-    sync(&File::open(p)?)?;
-    Ok(count)
+    if !dry {
+        sync(&File::open(p)?)?;
+    }
+    Ok((count, bytes))
+}
+
+fn empty_store(p: &Path) -> Result<bool> {
+    Ok(fs::read_dir(p)?
+        .all(|x| x.is_ok_and(|f| f.file_name().to_string_lossy().starts_with(".tmp-"))))
 }
 
 fn run(Request { root, op }: Request, signal: Signal) -> Result<serde_json::Value> {
@@ -304,7 +356,14 @@ fn run(Request { root, op }: Request, signal: Signal) -> Result<serde_json::Valu
     ensure!(dir.metadata()?.is_dir(), "expected dedicated directory");
     if matches!(
         op,
-        Prepare { .. } | Restore { .. } | Verify { .. } | Inspect { .. } | Status | Progress { .. }
+        Prepare { .. }
+            | Restore { .. }
+            | Verify { .. }
+            | Inspect { .. }
+            | Status
+            | Audit { .. }
+            | Replicate { .. }
+            | Progress { .. }
     ) {
         dir.lock_shared()?
     } else {
@@ -315,9 +374,7 @@ fn run(Request { root, op }: Request, signal: Signal) -> Result<serde_json::Valu
         load(&path)?
     } else {
         ensure!(
-            matches!(op, Begin { .. })
-                && fs::read_dir(p)?
-                    .all(|x| x.is_ok_and(|f| f.file_name().to_string_lossy().starts_with(".tmp-"))),
+            matches!(op, Begin { .. }) && empty_store(p)?,
             "expected empty store"
         );
         Catalog::default()
@@ -328,7 +385,11 @@ fn run(Request { root, op }: Request, signal: Signal) -> Result<serde_json::Valu
             world,
             chunk,
             schema,
+            stripe_width,
         } => {
+            if let Some(width) = stripe_width {
+                protection::valid_width(width)?;
+            }
             ensure!(
                 world > 0 && (16..=MAX as usize).contains(&chunk) && chunk % 16 == 0,
                 "invalid world or chunk"
@@ -342,6 +403,7 @@ fn run(Request { root, op }: Request, signal: Signal) -> Result<serde_json::Valu
                 chunk,
                 schema,
                 attempts: BTreeMap::new(),
+                stripe_width,
             });
             result = json!(c.epoch);
         }
@@ -405,12 +467,32 @@ fn run(Request { root, op }: Request, signal: Signal) -> Result<serde_json::Valu
             c.session(epoch)?;
             c.active = None;
         }
-        Drop { epoch } => ensure!(c.retained.remove(&epoch), "unknown epoch"),
+        Drop { epoch } => {
+            ensure!(c.retained.remove(&epoch), "unknown epoch");
+            c.imports.retain(|_, e| *e != epoch);
+        }
+        Replicate { epoch, target } => {
+            return Ok(json!(replica::replicate(p, &target, &c.open(p, epoch)?)?));
+        }
         Status => return Ok(json!(c)),
-        Gc => return Ok(json!(collect(p, &c)?)),
+        Gc => return Ok(json!(collect(p, &c, false)?.0)),
+        GcPlan => {
+            let (files, bytes) = collect(p, &c, true)?;
+            return Ok(json!({"files":files,"bytes":bytes}));
+        }
+        Audit { epoch } => return Ok(json!(protection::audit(p, &c.open(p, epoch)?)?)),
+        Repair { epoch } => return Ok(json!(protection::repair(p, &c.open(p, epoch)?)?)),
         Inspect { epoch } => return Ok(json!(c.open(p, epoch)?.schema)),
         Verify { epoch } => {
-            check_payload(p, &c.open(p, epoch)?.index, true)?;
+            let m = c.open(p, epoch)?;
+            if m.pq_v1.is_some() {
+                ensure!(
+                    protection::audit(p, &m)?.damaged.is_empty(),
+                    "damaged stripe, inspect audit"
+                );
+            } else {
+                check_payload(p, &m.index, true)?;
+            }
             return Ok(result);
         }
         Restore { epoch, views } => {
@@ -445,4 +527,32 @@ pub unsafe extern "C" fn stratum(input: *const c_char, signal: Signal) -> *mut c
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn release(p: *mut c_char) {
     drop(unsafe { CString::from_raw(p) })
+}
+
+/// Restricted operator interface. Tensor addresses are never parsed from CLI input.
+pub fn administer(root: PathBuf, args: &[String]) -> Result<serde_json::Value> {
+    use Op::*;
+    extern "C" fn noop() {}
+    let op = match args {
+        [cmd] if cmd == "status" => Status,
+        [cmd] if cmd == "gc-plan" => GcPlan,
+        [cmd] if cmd == "gc" => Gc,
+        [cmd, e, path] if cmd == "replicate" => Replicate {
+            epoch: e.parse()?,
+            target: path.into(),
+        },
+        [cmd, e] => {
+            let epoch = e.parse()?;
+            match cmd.as_str() {
+                "audit" => Audit { epoch },
+                "verify" => Verify { epoch },
+                "repair" => Repair { epoch },
+                "inspect" => Inspect { epoch },
+                "progress" => Progress { epoch, scrub: true },
+                _ => anyhow::bail!("unknown command, see stratum --help"),
+            }
+        }
+        _ => anyhow::bail!("invalid arguments, see stratum --help"),
+    };
+    run(Request { root, op }, noop)
 }

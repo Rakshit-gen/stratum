@@ -66,8 +66,10 @@ class Store:
             raise RuntimeError(response["error"])
         return response["value"]
 
-    def begin(self, world, schema, chunk=4 << 20):
-        return self._call("begin", world=world, schema=schema, chunk=chunk)
+    def begin(self, world, schema, chunk=4 << 20, *, stripe_width=None):
+        return self._call(
+            "begin", world=world, schema=schema, chunk=chunk, stripe_width=stripe_width
+        )
 
     def snapshot(self, epoch, rank, views, *, attempt=0):
         # Hold references even if the caller supplied a generator.
@@ -127,6 +129,18 @@ class Store:
 
     def status(self):
         return self._call("status")
+
+    def replicate(self, epoch, target):
+        return self._call("replicate", epoch=epoch, target=str(Path(target).resolve()))
+
+    def audit(self, epoch):
+        return self._call("audit", epoch=epoch)
+
+    def repair(self, epoch):
+        return self._call("repair", epoch=epoch)
+
+    def gc_plan(self):
+        return self._call("gc_plan")
 
     def gc(self):
         return self._call("gc")

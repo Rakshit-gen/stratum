@@ -9,6 +9,8 @@ The storage engine, planner and bounded snapshot queue are in Rust. Python
 passes tensor addresses and small JSON descriptors through ctypes. Tensor
 payloads never go through JSON or pickle.
 
+[Layout and commit protocol](docs/design.md) · [Recovery guide](docs/recovery.md) · [Benchmarks](docs/measurements.md)
+
 ## Run locally
 
 Use recent stable Rust, Python and a PyTorch build with Gloo. The recorded
@@ -21,6 +23,7 @@ make test
 make bench
 make bench-reshard
 make bench-window
+make bench-recovery
 # Optional, with a nightly Rust toolchain
 cargo install cargo-fuzz --locked --root target/fuzz-tools
 make fuzz
@@ -127,8 +130,34 @@ abort the epoch and start over.
 
 If a chunk is damaged, fence every affected rank and run `gc()` before retrying.
 A retained checkpoint may still pin the bad object. In that case GC preserves
-it and a deduplication hit fails verification. Recover from a good copy before
-reusing the store. A scrub reports corruption and never silently overwrites it.
+it and a deduplication hit fails verification. Repair the retained epoch if protected, or recover
+from a good copy before reusing the store. A scrub reports corruption and never silently overwrites it.
+
+## Recovering lost chunks
+
+A protected epoch tolerates two missing or corrupt files per stripe. Choose
+the width when declaring the schema. The rest of the save protocol stays the
+same.
+
+```python
+epoch = store.begin(world, schema, stripe_width=8)  # coordinator only
+```
+
+Protection is optional. Eight full chunks plus two parity chunks cost 25%
+extra payload space. The coordinator reads the data again during commit.
+A healthy restore reads only the required data chunks. A damaged read can
+recover in memory. Use `store.audit(epoch)` to see damage and
+`store.repair(epoch)` to persist verified reconstructions.
+
+For a separate copy, call `store.replicate(epoch, backup_directory)`. The
+destination keeps its own epoch numbers. The returned dictionary includes
+the destination epoch and the bytes copied or reused. Both stores must be on
+mounted filesystems with the required locking and sync behavior.
+
+The [Gloo test](tests/training.py) copies a protected checkpoint, retires
+the original, deletes two data files from the copy and resumes on a different
+number of workers before repairing the files. The [recovery guide](docs/recovery.md)
+covers the Rust CLI, retry behavior and failure boundaries.
 
 ## What happens on disk
 
@@ -144,8 +173,8 @@ reusing the store. A scrub reports corruption and never silently overwrites it.
   and atomically replaces the catalog. The default commit checks lengths and trusts
   hashes calculated at prepare. Call `verify(epoch)` to scrub a retained epoch.
 - Restore binary-searches each requested start, verifies each intersecting
-  block and copies the overlap straight into the destination. Payload scratch
-  is one block. A late error can leave earlier ranges filled. Discard the
+  block and copies the overlap straight into the destination. Healthy reads use one scratch block. A degraded read also
+  needs the two syndrome buffers. A late error can leave earlier ranges filled. Discard the
   destinations and retry from a good generation.
 - `status()` reports retained epochs and the current session. After a coordinator
   exit, check retained epochs first. Retry commit if still active and all ranks
@@ -170,11 +199,9 @@ The binding handles tensors only. Save application counters, RNG state and
 sampler positions explicitly when needed. No automatic FSDP layout conversion.
 
 Use the same engine version across processes. Existing flat manifests remain
-readable. Older writers do not understand attempts or packed shards.
+readable. Older writers do not understand attempts, packed shards or parity.
 
 Every reader loads the global metadata index. Tiny runs inflate it, repeated
 views can reread a block, and shifting shard boundaries can reduce deduplication.
 The flat directory and exclusive metadata phase have only been tested locally.
 No GPU, network filesystem or power-cut results are implied.
-
-[Design and sources](docs/design.md) · [Measurements](docs/measurements.md)

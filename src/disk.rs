@@ -36,11 +36,25 @@ pub fn read_checked(path: &Path, h: &str, len: u64) -> Result<Vec<u8>> {
     Ok(d)
 }
 pub fn read_into(path: &Path, h: &str, len: u64, d: &mut Vec<u8>) -> Result<()> {
-    d.resize(len as usize, 0);
-    let mut f = File::open(path)?;
-    f.read_exact(d)?;
-    ensure!(f.read(&mut [0])? == 0 && digest(d) == h, "bad chunk {h}");
+    ensure!(read_available(path, h, len, d)?, "bad chunk {h}");
     Ok(())
+}
+
+// Missing or invalid bytes are erasures. Fail closed on other I/O errors.
+pub fn read_available(path: &Path, h: &str, len: u64, d: &mut Vec<u8>) -> Result<bool> {
+    let mut f = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    d.resize(len as usize, 0);
+    if let Err(e) = f.read_exact(d) {
+        if e.kind() == std::io::ErrorKind::UnexpectedEof {
+            return Ok(false);
+        }
+        return Err(e.into());
+    }
+    Ok(f.read(&mut [0])? == 0 && digest(d) == h)
 }
 pub fn object(root: &Path, h: &str) -> Result<PathBuf> {
     ensure!(
@@ -65,7 +79,7 @@ pub fn save(root: &Path, name: &str, value: &impl Serialize) -> Result<()> {
     sync(&File::open(root)?)?;
     Ok(())
 }
-// Only catalog can replace an existing name. A hard link elects one producer
+// Catalog updates and verified repairs use rename. A hard link elects one producer
 // even when two processes stage the same rank or identical content.
 pub fn publish(root: &Path, name: &str, data: &[u8], replace: bool) -> Result<()> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -90,9 +104,17 @@ pub fn publish(root: &Path, name: &str, data: &[u8], replace: bool) -> Result<()
     f.write_all(&data[mid..])?;
     sync(&f)?;
     if replace {
-        fault("before_catalog");
+        fault(if name == "catalog" {
+            "before_catalog"
+        } else {
+            "before_repair"
+        });
         fs::rename(tmp, dest)?;
-        fault("after_catalog");
+        fault(if name == "catalog" {
+            "after_catalog"
+        } else {
+            "after_repair"
+        });
     } else {
         let linked = fs::hard_link(&tmp, &dest);
         fs::remove_file(tmp)?;

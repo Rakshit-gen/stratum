@@ -56,16 +56,46 @@ allocator and runtime effects. The input intentionally repeats and doesn't
 represent a dense 1 GiB training allocation. This is a bounded staging and
 deduplication exercise. Real model compression depends on repeated content.
 
+## Cost of two-erasure recovery
+
+`make bench-recovery` runs a separate one-process CPU experiment. It saves
+32 MiB of seeded data in 1 MiB chunks. Each paired trial uses the same tensor
+in fresh directories. The protected run stores four groups of eight data
+chunks plus two parity objects per group, adding 8 MiB. The first two
+payloads of the same stripe are then deleted.
+
+| Operation | Plain | Protected |
+| --- | ---: | ---: |
+| Durable save | 32.66 ms | 98.07 ms |
+| Healthy warm restore | 33.37 ms | 33.33 ms |
+| Warm restore with two files missing | unavailable | 46.69 ms |
+| Persist both repairs | unavailable | 56.15 ms |
+
+[Raw samples](../bench/apple-m4-recovery.json) include five measured pairs
+after one warmup. The order alternates. Save includes begin, staging, writes
+and commit. Encoding rereads all 32 MiB under the coordinator lock. Healthy
+restore skips parity. Degraded restore performed 38 verified object reads,
+30 for surviving data plus eight to solve the missing pair. The decoder kept
+the second recovered chunk for the next request. Repair includes a full audit,
+a second pass over the damaged stripe and two durable replacements. Output
+comparisons and the final audit are outside the timers.
+
+These are warm local timings. The parity path took about three times as long
+to save. The test did not include a failed disk or a remote backup target.
+
 ## Correctness
 
 - `PROPTEST_CASES=3000 make test` passed two randomized dense-oracle checks,
-  a seek near the end of a virtual 1 PiB tensor and 16 integration tests.
+  a seek near the end of a virtual 1 PiB tensor, field arithmetic and randomized erasure checks, and 28 integration tests.
   The virtual test checks arithmetic without allocating the tensor. The
   integration suite includes process death on both sides of a rank change,
   a same-length corruption before commit, and GC while a writer is paused.
 - Two Gloo workers train an 11 by 23 FP64 linear layer by input columns. They
   sum partial predictions, save at step 5 and continue to 12. Three new
   workers restore step 5 by output rows and repeat the remaining updates.
+  Before restart the test replicated step 5, dropped it from the source,
+  ran GC and removed two data objects from the replica. Restore reconstructed
+  both in memory. The test repaired and verified the replica after training.
   Each reads its ranges from the uninterrupted step-12 reference. Maximum
   absolute weight difference was 1.11e-16. Adam moments and step passed with
   absolute and relative tolerance 1e-12. Inputs depend only on step and
@@ -75,7 +105,8 @@ deduplication exercise. Real model compression depends on repeated content.
   rectangle starting at (2, 1). All values matched.
 - `make fuzz` completed 100,000 libFuzzer executions with seed 42, covering
   flat intervals near the u64 limit and rectangular intersections checked
-  against independent coordinate arithmetic. The AddressSanitizer build
+  against independent coordinate arithmetic. It also exercises the parity
+  codec with one or two erasures. The AddressSanitizer build
   stalled at startup here. The completed run used coverage instrumentation
   without a sanitizer.
 

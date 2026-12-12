@@ -2,7 +2,7 @@ PYTHON ?= .venv/bin/python
 export PYTHONPATH := $(CURDIR)/python
 export PATH := $(CURDIR)/target/fuzz-tools/bin:$(PATH)
 
-.PHONY: build test bench bench-reshard bench-window fuzz
+.PHONY: build test bench bench-reshard bench-window bench-recovery fuzz
 build:
 	cargo build --release --locked
 
@@ -12,6 +12,7 @@ test:
 	cargo test --locked
 	cargo build --release --locked --features faults
 	$(PYTHON) tests/failures.py
+	$(PYTHON) tests/recovery.py
 	cargo build --release --locked
 	$(PYTHON) tests/training.py
 
@@ -23,6 +24,9 @@ bench-reshard: build
 
 bench-window: build
 	$(PYTHON) bench/window.py
+
+bench-recovery: build
+	$(PYTHON) bench/recovery.py
 
 fuzz:
 	cargo +nightly fuzz run -s none ranges -- -runs=100000 -seed=42
