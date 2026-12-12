@@ -3,6 +3,7 @@ use receipt::Worker;
 mod codec;
 mod disk;
 mod layout;
+mod merge;
 mod pages;
 mod plan;
 mod protection;
@@ -22,6 +23,8 @@ use std::{
 
 #[derive(Serialize, Deserialize)]
 struct Session {
+    #[serde(default)]
+    stream: bool,
     paged: Option<bool>,
     receipt_id: Option<[u8; 16]>,
     step: Option<u64>,
@@ -155,13 +158,8 @@ impl Catalog {
                     .roots
                     .get(&epoch)
                     .context("legacy generation has no catalog digest")?;
-                let m = self.open(p, epoch)?;
-                let report = protection::audit(p, &m)?;
-                ensure!(
-                    report.damaged.is_empty(),
-                    "damaged payload or parity, inspect audit"
-                );
-                Ok(json!({"epoch":epoch,"step":m.step,"root":root}))
+                let step = self.verify(p, epoch)?;
+                Ok(json!({"epoch":epoch,"step":step,"root":root}))
             })();
             match check {
                 Ok(selected) => return Ok(json!({"selected":selected,"rejected":rejected})),
@@ -180,6 +178,24 @@ impl Catalog {
     fn session(&self, e: u64) -> Result<&Session> {
         ensure!(self.epoch == e, "stale worker");
         self.active.as_ref().context("closed epoch")
+    }
+    fn verify(&self, p: &Path, e: u64) -> Result<Option<u64>> {
+        if self.paged.contains(&e) {
+            let mut data = Vec::new();
+            return self
+                .pager(p, e)?
+                .scan(|name, hash, len| read_into(&p.join(name), hash, len, &mut data));
+        }
+        let m = self.open(p, e)?;
+        if m.pq_v1.is_some() {
+            ensure!(
+                protection::audit(p, &m)?.damaged.is_empty(),
+                "damaged stripe, inspect audit"
+            );
+        } else {
+            check_payload(p, &m.index, true)?;
+        }
+        Ok(m.step)
     }
     fn pager(&self, p: &Path, e: u64) -> Result<pages::Pager> {
         ensure!(self.retained.contains(&e), "uncommitted generation");
@@ -282,25 +298,38 @@ fn prepare(p: &Path, worker: Worker, s: &Session, views: Vec<View>, signal: Sign
     worker.publish(p, s, index)
 }
 
+fn check_block(p: &Path, b: &Block, scrub: bool, buf: &mut Vec<u8>) -> Result<()> {
+    ensure!((1..=MAX).contains(&b.len), "invalid chunk length");
+    let file = object(p, &b.hash)?;
+    if scrub {
+        read_into(&file, &b.hash, b.len, buf).with_context(|| format!("checking {}", b.hash))?;
+    } else {
+        ensure!(
+            fs::metadata(file)?.len() == b.len,
+            "missing or truncated chunk"
+        );
+    }
+    Ok(())
+}
 fn check_payload(p: &Path, index: &Index, scrub: bool) -> Result<()> {
     let mut buf = Vec::new();
     for b in index.values().flat_map(Partition::blocks) {
-        ensure!((1..=MAX).contains(&b.len), "invalid chunk length");
-        let file = object(p, &b.hash)?;
-        if scrub {
-            read_into(&file, &b.hash, b.len, &mut buf)
-                .with_context(|| format!("checking {}", b.hash))?;
-        } else {
-            ensure!(
-                fs::metadata(file)?.len() == b.len,
-                "missing or truncated chunk"
-            );
-        }
+        check_block(p, b, scrub, &mut buf)?;
     }
     Ok(())
 }
 
 fn commit(p: &Path, e: u64, s: Session, scrub: bool) -> Result<(String, bool)> {
+    // A coordinator may have died after syncing this unpublished manifest.
+    let name = manifest(e);
+    if p.join(&name).try_exists()? {
+        fs::remove_file(p.join(&name))?;
+    }
+    if let Some(merged) = merge::Merge::open(p, e, &s)? {
+        let root = pages::write_merged(p, &name, &s, merged, scrub)?;
+        fault("after_manifest");
+        return Ok((root, true));
+    }
     let mut index = Index::new();
     for rank in 0..s.world {
         let parts = s.worker(e, rank)?.read(p, &s)?;
@@ -318,11 +347,6 @@ fn commit(p: &Path, e: u64, s: Session, scrub: bool) -> Result<(String, bool)> {
         check_payload(p, &index, scrub)?;
         None
     };
-    // A coordinator may have died after syncing this unpublished manifest.
-    let name = manifest(e);
-    if p.join(&name).try_exists()? {
-        fs::remove_file(p.join(&name))?;
-    }
     // Commit and replication must use the same serializer. Even an omitted
     // optional field changes the digest pinned by the coordinator.
     let paged = s.paged.unwrap_or_else(|| {
@@ -350,8 +374,17 @@ fn write_manifest(p: &Path, name: &str, m: &Manifest, paged: bool) -> Result<Str
 fn collect(p: &Path, c: &Catalog, dry: bool) -> Result<(usize, u64)> {
     let mut live = BTreeSet::new();
     for &e in &c.retained {
-        let m = c.open(p, e)?;
         live.insert(manifest(e));
+        if c.paged.contains(&e) {
+            c.pager(p, e)?.scan(|name, _, _| {
+                if !live.contains(name) {
+                    live.insert(name.to_owned());
+                }
+                Ok(())
+            })?;
+            continue;
+        }
+        let m = c.open(p, e)?;
         if let Some(code) = m.pq_v1 {
             live.extend(code.names());
         }
@@ -367,14 +400,11 @@ fn collect(p: &Path, c: &Catalog, dry: bool) -> Result<(usize, u64)> {
             let worker = s.worker(c.epoch, rank)?;
             let name = worker.name();
             if p.join(&name).try_exists()? {
-                let parts = worker.read(p, s)?;
+                worker.visit(p, s, |b| {
+                    live.insert(b.hash.clone());
+                    Ok(())
+                })?;
                 live.insert(name);
-                live.extend(
-                    parts
-                        .values()
-                        .flat_map(Partition::blocks)
-                        .map(|b| b.hash.clone()),
-                );
             }
         }
     }
@@ -468,6 +498,7 @@ fn run(Request { root, op }: Request, signal: Signal) -> Result<serde_json::Valu
             }
             c.epoch = c.epoch.checked_add(1).context("epoch exhaustion")?;
             c.active = Some(Session {
+                stream: true,
                 paged,
                 step,
                 receipt_id: Some(receipt::session_id()?),
@@ -487,9 +518,10 @@ fn run(Request { root, op }: Request, signal: Signal) -> Result<serde_json::Valu
                 let worker = s.worker(epoch, rank)?;
                 let file = p.join(worker.name());
                 if file.try_exists()? {
-                    let check = worker.read(p, s).and_then(|parts| {
+                    let mut buf = Vec::new();
+                    let check = worker.visit(p, s, |b| {
                         if scrub {
-                            check_payload(p, &parts, true)?;
+                            check_block(p, b, true, &mut buf)?;
                         }
                         Ok(())
                     });
@@ -566,15 +598,7 @@ fn run(Request { root, op }: Request, signal: Signal) -> Result<serde_json::Valu
         Repair { epoch } => return Ok(json!(protection::repair(p, &c.open(p, epoch)?)?)),
         Inspect { epoch } => return Ok(json!(c.open(p, epoch)?.schema)),
         Verify { epoch } => {
-            let m = c.open(p, epoch)?;
-            if m.pq_v1.is_some() {
-                ensure!(
-                    protection::audit(p, &m)?.damaged.is_empty(),
-                    "damaged stripe, inspect audit"
-                );
-            } else {
-                check_payload(p, &m.index, true)?;
-            }
+            c.verify(p, epoch)?;
             return Ok(result);
         }
         Select => return c.select(p),

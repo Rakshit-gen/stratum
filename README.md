@@ -24,6 +24,7 @@ make bench
 make bench-reshard
 make bench-window
 make bench-pages
+make bench-coordinator
 make bench-recovery
 # Optional, with a nightly Rust toolchain
 cargo install cargo-fuzz --locked --root target/fuzz-tools
@@ -237,7 +238,15 @@ Use the same engine version across processes. Existing flat manifests remain
 readable. Older writers can discard catalog digests during updates. Finish
 upgrading every process before writing to a store with the new format.
 
-Commit and maintenance still load the global index. Paged readers load the
+For paged commits of unprotected flat shards, the coordinator merges sorted
+rank receipts 64 records at a time per rank. A large index spills links to
+temporary storage. Workers still sort local block metadata in memory.
+Rectangles, P/Q construction, legacy receipts, JSON manifests, replication,
+inspection, audit and repair use the full index. Paged verification and GC
+walk the pages. GC still tracks each distinct live file and protected scans
+track each distinct payload. See [coordinator measurements](docs/measurements.md#coordinator-memory).
+
+Paged readers load the
 geometry of requested tensors and keep a bounded path through block metadata.
 Repeated views can reread blocks. Shifting shard boundaries can reduce deduplication.
 The flat directory and exclusive metadata phase have only been tested locally.

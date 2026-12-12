@@ -133,3 +133,17 @@ Local parity cannot protect a lost catalog, a destroyed manifest, or an
 unavailable volume. An independent copy is useful only if the destination
 survives the failure. All automated tests here use two local directories.
 There is no network protocol, off-host durability claim or automatic failover.
+
+## Interrupted index build
+
+Check the catalog before retrying. If the epoch is active, use
+`store.progress(epoch, scrub=True)`. An interrupted receipt write leaves
+the rank unprepared. A checksum failure in a published receipt appears
+under `damaged`. Replace that attempt and prepare it again from the same
+training step. Both GC and its preview refuse to proceed with a damaged
+current receipt.
+
+If all ranks are prepared, retry commit. It rebuilds the index from the
+beginning and discards any unpublished manifest for that epoch. Temporary
+link files disappear when the process closes them. GC can reclaim leftover
+manifest fragments. Leave retained manifests and the catalog in place.

@@ -54,7 +54,7 @@ fn unique(index: &Index) -> Vec<Member<'_>> {
     out
 }
 
-const PREFIXES: [&str; 2] = ["pq1-p-", "pq1-q-"];
+pub(crate) const PREFIXES: [&str; 2] = ["pq1-p-", "pq1-q-"];
 pub fn is_parity(name: &str) -> bool {
     PREFIXES.iter().any(|prefix| {
         name.strip_prefix(prefix)

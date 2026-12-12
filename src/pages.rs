@@ -1,8 +1,11 @@
 //! SPG1. Ordered child links hold minimum keys. The last 12 bytes are a
 //! little-endian root length and magic. The catalog pins the root's digest.
+mod levels;
+mod scan;
 use crate::{
-    Manifest,
+    Manifest, Session,
     disk::{digest, fault, sync, temporary},
+    merge::Merge,
     plan::*,
     protection::{self, Protection, Stripe},
 };
@@ -164,27 +167,37 @@ impl Writer {
     }
 
     fn directory(&mut self, m: &Manifest) -> Result<Option<Link>> {
-        let mut names = vec![];
-        let mut group = Directory::new();
-        for (name, spec) in &m.schema {
-            let parts = match m.index.get(name) {
+        self.build_directory(&m.schema, |writer, _, name, _| {
+            Ok(match m.index.get(name) {
                 None => Parts::Empty,
                 Some(Partition::Flat(blocks)) if blocks.len() == 1 => {
-                    Parts::Inline(self.leaf(blocks))
+                    Parts::Inline(writer.leaf(blocks))
                 }
-                Some(Partition::Flat(blocks)) => Parts::Flat(self.blocks(blocks)?),
+                Some(Partition::Flat(blocks)) => Parts::Flat(writer.blocks(blocks)?),
                 Some(Partition::Packed { tiles }) => {
                     let mut regions = Vec::with_capacity(tiles.len());
                     for t in tiles {
                         regions.push(Rectangle {
                             origin: t.origin.clone(),
                             shape: t.shape.clone(),
-                            blocks: self.blocks(&t.blocks)?,
+                            blocks: writer.blocks(&t.blocks)?,
                         });
                     }
                     Parts::Packed(regions)
                 }
-            };
+            })
+        })
+    }
+
+    fn build_directory(
+        &mut self,
+        schema: &Schema,
+        mut part: impl FnMut(&mut Self, usize, &str, &Spec) -> Result<Parts>,
+    ) -> Result<Option<Link>> {
+        let mut names = vec![];
+        let mut group = Directory::new();
+        for (ordinal, (name, spec)) in schema.iter().enumerate() {
+            let parts = part(self, ordinal, name, spec)?;
             // Keep large geometry tables out of unrelated scalar lookups.
             let large = matches!(&parts, Parts::Packed(regions) if regions.len() > 8);
             if large && !group.is_empty() {
@@ -205,17 +218,71 @@ impl Writer {
 }
 
 pub fn write(dir: &Path, name: &str, m: &Manifest) -> Result<String> {
+    publish_manifest(dir, name, m.step, |writer| {
+        let parity = writer.parity(m)?;
+        let names = writer.directory(m)?;
+        Ok((names, parity))
+    })
+}
+
+pub fn write_merged(
+    dir: &Path,
+    name: &str,
+    s: &Session,
+    mut merge: Merge,
+    scrub: bool,
+) -> Result<String> {
+    let mut scratch = Vec::new();
+    publish_manifest(dir, name, s.step, |writer| {
+        let names = writer.build_directory(&s.schema, |writer, ordinal, key, spec| {
+            let (width, bytes) = (spec.width()?, spec.bytes()?);
+            let mut next = 0u64;
+            let mut leaf = Leaf::default();
+            let mut links = levels::Level::default();
+            while let Some(b) = merge.next_for(ordinal)? {
+                next = b.advance(key, next, width)?;
+                ensure!(next <= bytes, "invalid coverage for {key}");
+                crate::check_block(dir, &b, scrub, &mut scratch)?;
+                leaf.blocks.push(b);
+                if leaf.blocks.len() == FANOUT {
+                    links.push(dir, (leaf.blocks[0].start, writer.page(&leaf, 0)?))?;
+                    leaf.blocks.clear();
+                    fault("merged_leaf");
+                }
+            }
+            ensure!(next == bytes, "incomplete {key}");
+            if bytes == 0 {
+                return Ok(Parts::Empty);
+            }
+            if leaf.blocks.len() == 1 && leaf.blocks[0].start == 0 {
+                return Ok(Parts::Inline(leaf));
+            }
+            if !leaf.blocks.is_empty() {
+                links.push(dir, (leaf.blocks[0].start, writer.page(&leaf, 0)?))?;
+            }
+            Ok(Parts::Flat(links.finish(dir, writer)?))
+        })?;
+        merge.finish()?;
+        Ok((names, None))
+    })
+}
+
+fn publish_manifest(
+    dir: &Path,
+    name: &str,
+    step: Option<u64>,
+    build: impl FnOnce(&mut Writer) -> Result<(Option<Link>, Option<Parity>)>,
+) -> Result<String> {
     let (tmp, file) = temporary(dir)?;
     let mut w = Writer {
         out: BufWriter::new(file),
         offset: 0,
         membership: BTreeMap::new(),
     };
-    let parity = w.parity(m)?;
-    let names = w.directory(m)?;
+    let (names, parity) = build(&mut w)?;
     let root = Root {
         version: 1,
-        step: m.step,
+        step,
         names,
         parity,
         bytes: w.offset,

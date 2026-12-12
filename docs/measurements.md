@@ -120,10 +120,42 @@ comparisons and the final audit are outside the timers.
 These are warm local timings. The parity path took about three times as long
 to save. The test did not include a failed disk or a remote backup target.
 
+## Coordinator memory
+
+One 16-byte object appears at every offset of a uint8 tensor. This isolates
+the cost of tracking ranges. Four logical ranks prepare receipts sequentially.
+Each trial starts with fresh hard links to the same prepared files. Commit
+uses the normal length checks and durable publication. GC preview scans the
+committed state without deleting files. Both operations run in separate
+fresh Python processes without PyTorch. Preparation and full verification
+are outside both timers.
+
+| References | Writer | Commit ms | Peak MiB | GC preview ms | Peak MiB |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 4,096 | 9c3d332 | 25.11 | 24.75 | 3.23 | 24.39 |
+| 4,096 | Streaming | 26.96 | 24.17 | 2.37 | 24.08 |
+| 65,536 | 9c3d332 | 366.79 | 38.50 | 45.81 | 31.98 |
+| 65,536 | Streaming | 396.79 | 24.33 | 31.82 | 24.11 |
+
+Medians of three runs per cell on the same M4. Peak RSS includes the
+interpreter. At 65,536 ranges commit took about 30 ms longer and used
+14.2 MiB less peak memory. Rank receipts shrank from 6,550,518 to 3,146,052
+bytes. Both sizes produced matching SPG1 digests across writers. GC still
+needs a set of live filenames. This workload has just one live data file
+and says little about GC on millions of distinct objects or storage bandwidth.
+
+Run `make bench-coordinator`. To repeat the baseline, copy
+[`bench/coordinator.py`](../bench/coordinator.py) into a separate checkout
+of `9c3d332`, build there with `make build` and run
+`PYTHONPATH=python python bench/coordinator.py` with the same environment.
+Raw samples are [baseline](../bench/apple-m4-coordinator-9c3d332.json)
+and [streaming](../bench/apple-m4-coordinator-stream.json). Each pair gives
+elapsed milliseconds and peak RSS in bytes.
+
 ## Correctness
 
 - `PROPTEST_CASES=3000 make test` passed two randomized dense-oracle checks,
-  a seek near the end of a virtual 1 PiB tensor, field arithmetic and randomized erasure checks, and 46 integration tests.
+  a seek near the end of a virtual 1 PiB tensor, field arithmetic and randomized erasure checks, a spill checksum test, and 54 integration tests.
   The virtual test checks arithmetic without allocating the tensor. The
   integration suite includes process death on both sides of a rank change,
   a same-length corruption before commit, and GC while a writer is paused.

@@ -258,8 +258,68 @@ that stripe. Repeating member hashes here costs space, but avoids scanning
 all model hashes for one missing object. Reconstructed data must still match
 the hash in the block leaf.
 
-The writer, full verification and maintenance operations still materialize
-the complete index. The catalog also grows with retained epochs. Paging
-targets the worker restore path, where every rank used to pay the global
-index cost. A selective read deliberately cannot certify the health of an
-unvisited page.
+A selective read cannot certify the health of an unvisited page. Full
+verification walks the entire tree. The catalog grows with retained epochs.
+
+## Streaming coordinator invariants
+
+With 65,536 repeated references, a fresh coordinator process used about
+38.5 MiB at commit and 32 MiB during a GC preview. The data fits in one
+16-byte object. Reading each receipt into an Index and accumulating those
+indexes makes coordinator memory depend on the number of logical ranges.
+
+1. For unprotected flat shards, sort by schema ordinal and byte offset.
+   Bind the sorted stream to the same session, epoch, rank, attempt and
+   training step as the original receipt. Authenticate the entire stream
+   before any manifest becomes reachable. Empty ranks still participate.
+2. Keep a cursor and one merge head per rank. Limit open files independently
+   of worker count. Validate exact coverage, alignment, extent and object
+   length as the merge advances. Reject holes, overlaps and bad ordering.
+3. Emit the existing SPG1 layout in the same byte order. A coordinator retry
+   or a replica must produce the same digest for the same manifest.
+4. Sweep only after all retained pages and current receipts have been read
+   successfully. A truncated stream or failed checksum at the last record
+   must prevent both catalog publication and garbage collection.
+5. Keep the existing path for legacy receipts, rectangular writes and P/Q
+   construction. The global sort of distinct parity inputs needs a different
+   algorithm. Avoid implying this optimization covers that work.
+
+### From sorted receipts to pages
+
+The worker already holds its own block list when it finishes staging. Sorting
+there avoids an external sort at commit. New sessions allow SFR1 for flat,
+unprotected receipts unless paging is explicitly disabled. A mixed cohort
+can contain both SFR1 and JSON. The coordinator falls back to the in-memory
+writer if any rank uses JSON or the output is below the automatic paging
+threshold. An old active session keeps its original receipt format.
+
+All integers are little endian. The header contains `SFR1`, the 16-byte
+session ID, epoch (u64), rank (u32), attempt (u64), a one-byte step presence
+flag and step (u64, zero when absent). Each 48-byte record contains a u32
+ordinal in the sorted schema, u32 byte length, u64 byte offset and 32 raw
+digest bytes. A final 32-byte BLAKE3 covers the header and all records.
+The file length determines the record count.
+
+Under the exclusive store lock each cursor reopens its receipt for 64
+records at a time. Keeping an open descriptor per rank was simpler but
+would make the process limit a hard cap on world size. A min-heap picks
+the next range in O(log ranks). One running offset checks coverage.
+A bad trailer can surface after several leaves have been written. Those
+leaves are in an unpublished temporary file. The catalog stays unchanged.
+
+SPG1 lays out complete levels consecutively. Writing a parent as soon as
+its children arrived would change subsequent offsets and the root digest.
+Instead, each level holds up to 256 links, enough for 8,192 blocks at
+the first level. Overflow goes to an immediately unlinked scratch file.
+A length prefix bounds each batch and a running digest checks the entire
+file on replay. A crash discards scratch state. Retry starts at the receipts.
+This trades temporary disk space and another pass over links for a fixed
+amount of buffering per level. The coordinator also holds the schema,
+directory links, one cursor per worker and one payload buffer during scrub.
+
+Paged verification, checkpoint selection and GC walk the trees in order.
+Verification can read a repeated chunk more than once. GC records distinct
+filenames and visits current receipts before deleting anything. Protected
+scans retain distinct hashes to check stripe ordering and membership.
+Packed descriptors still include the geometry of every tile in the tensor.
+Replication, inspect, audit and repair still rebuild the full index.

@@ -2,8 +2,10 @@
 use crate::{
     Index, Session,
     disk::{load, save},
+    merge::{self, Cursor},
+    plan::{Block, Partition},
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{fs::File, io::Read, path::Path};
 
@@ -58,6 +60,15 @@ impl Worker {
     pub fn publish(self, p: &Path, s: &Session, index: Index) -> Result<()> {
         let name = self.name();
         if let Some(session) = s.receipt_id {
+            if s.stream
+                && s.stripe_width.is_none()
+                && s.paged != Some(false)
+                && index
+                    .values()
+                    .all(|part| matches!(part, Partition::Flat(_)))
+            {
+                return merge::write(p, s, &self, session, index);
+            }
             save(
                 p,
                 &name,
@@ -73,7 +84,44 @@ impl Worker {
         Ok(())
     }
 
+    pub fn visit(
+        &self,
+        p: &Path,
+        s: &Session,
+        mut visit: impl FnMut(&Block) -> Result<()>,
+    ) -> Result<()> {
+        if let Some(mut cursor) = Cursor::open(p, s, self)? {
+            while let Some(row) = cursor.next()? {
+                ensure!(row.tensor < s.schema.len(), "unknown tensor ordinal");
+                visit(&row.block())?;
+            }
+        } else {
+            for b in self.json(p, s)?.values().flat_map(Partition::blocks) {
+                visit(b)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn read(&self, p: &Path, s: &Session) -> Result<Index> {
+        let Some(mut cursor) = Cursor::open(p, s, self)? else {
+            return self.json(p, s);
+        };
+        let keys: Vec<_> = s.schema.keys().collect();
+        let mut index = Index::new();
+        while let Some(row) = cursor.next()? {
+            let name = keys.get(row.tensor).context("unknown tensor ordinal")?;
+            let part = index
+                .entry((*name).clone())
+                .or_insert_with(|| Partition::Flat(vec![]));
+            if let Partition::Flat(v) = part {
+                v.push(row.block());
+            }
+        }
+        Ok(index)
+    }
+
+    fn json(&self, p: &Path, s: &Session) -> Result<Index> {
         let path = p.join(self.name());
         if let Some(id) = s.receipt_id {
             let receipt: Receipt = load(&path)?;
