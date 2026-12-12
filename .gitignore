@@ -1,0 +1,7 @@
+/target
+
+.venv/
+__pycache__/
+fuzz/target/
+fuzz/artifacts/
+fuzz/corpus/

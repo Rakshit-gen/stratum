@@ -1,0 +1,22 @@
+PYTHON ?= .venv/bin/python
+export PYTHONPATH := $(CURDIR)/python
+export PATH := $(CURDIR)/target/fuzz-tools/bin:$(PATH)
+
+.PHONY: build test bench fuzz
+build:
+	cargo build --release --locked
+
+test:
+	cargo fmt --check
+	cargo clippy --locked --all-features --all-targets -- -D warnings
+	cargo test --locked
+	cargo build --release --locked --features faults
+	$(PYTHON) tests/failures.py
+	cargo build --release --locked
+	$(PYTHON) tests/training.py
+
+bench: build
+	$(PYTHON) bench/cpu.py
+
+fuzz:
+	cargo +nightly fuzz run -s none ranges -- -runs=100000 -seed=42
