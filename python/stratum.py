@@ -66,13 +66,16 @@ class Store:
             raise RuntimeError(response["error"])
         return response["value"]
 
-    def begin(self, world, schema, chunk=4 << 20, *, stripe_width=None, step=None):
+    def begin(
+        self, world, schema, chunk=4 << 20, *, stripe_width=None, step=None, paged=None
+    ):
         return self._call(
             "begin",
             world=world,
             schema=schema,
             chunk=chunk,
             stripe_width=stripe_width,
+            paged=paged,
             step=step,
         )
 

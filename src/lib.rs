@@ -3,6 +3,7 @@ use receipt::Worker;
 mod codec;
 mod disk;
 mod layout;
+mod pages;
 mod plan;
 mod protection;
 mod replica;
@@ -21,6 +22,7 @@ use std::{
 
 #[derive(Serialize, Deserialize)]
 struct Session {
+    paged: Option<bool>,
     receipt_id: Option<[u8; 16]>,
     step: Option<u64>,
     world: u32,
@@ -38,6 +40,8 @@ struct Catalog {
     retained: BTreeSet<u64>,
     #[serde(default)]
     roots: BTreeMap<u64, String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    paged: BTreeSet<u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     imports: BTreeMap<String, u64>,
 }
@@ -54,6 +58,7 @@ struct Manifest {
 #[serde(tag = "op", rename_all = "snake_case")]
 enum Op {
     Begin {
+        paged: Option<bool>,
         step: Option<u64>,
         world: u32,
         chunk: usize,
@@ -176,9 +181,18 @@ impl Catalog {
         ensure!(self.epoch == e, "stale worker");
         self.active.as_ref().context("closed epoch")
     }
+    fn pager(&self, p: &Path, e: u64) -> Result<pages::Pager> {
+        ensure!(self.retained.contains(&e), "uncommitted generation");
+        let root = self.roots.get(&e).context("missing paged root")?;
+        pages::Pager::open(&p.join(manifest(e)), root)
+    }
     fn open(&self, p: &Path, e: u64) -> Result<Manifest> {
         ensure!(self.retained.contains(&e), "uncommitted generation");
-        let m: Manifest = load_bound(&p.join(manifest(e)), self.roots.get(&e))?;
+        let m: Manifest = if self.paged.contains(&e) {
+            self.pager(p, e)?.full()?
+        } else {
+            load_bound(&p.join(manifest(e)), self.roots.get(&e))?
+        };
         validate(&m.schema, &m.index)?;
         for b in m.index.values().flat_map(Partition::blocks) {
             object(p, &b.hash)?;
@@ -286,7 +300,7 @@ fn check_payload(p: &Path, index: &Index, scrub: bool) -> Result<()> {
     Ok(())
 }
 
-fn commit(p: &Path, e: u64, s: Session, scrub: bool) -> Result<String> {
+fn commit(p: &Path, e: u64, s: Session, scrub: bool) -> Result<(String, bool)> {
     let mut index = Index::new();
     for rank in 0..s.world {
         let parts = s.worker(e, rank)?.read(p, &s)?;
@@ -311,18 +325,26 @@ fn commit(p: &Path, e: u64, s: Session, scrub: bool) -> Result<String> {
     }
     // Commit and replication must use the same serializer. Even an omitted
     // optional field changes the digest pinned by the coordinator.
-    let root = save(
-        p,
-        &name,
-        &Manifest {
-            step: s.step,
-            schema: s.schema,
-            index,
-            pq_v1,
-        },
-    )?;
+    let paged = s.paged.unwrap_or_else(|| {
+        s.schema.len() >= 128 || index.values().flat_map(Partition::blocks).take(256).count() == 256
+    });
+    let m = Manifest {
+        step: s.step,
+        schema: s.schema,
+        index,
+        pq_v1,
+    };
+    let root = write_manifest(p, &name, &m, paged)?;
     fault("after_manifest");
-    Ok(root)
+    Ok((root, paged))
+}
+
+fn write_manifest(p: &Path, name: &str, m: &Manifest, paged: bool) -> Result<String> {
+    if paged {
+        pages::write(p, name, m)
+    } else {
+        save(p, name, m)
+    }
 }
 
 fn collect(p: &Path, c: &Catalog, dry: bool) -> Result<(usize, u64)> {
@@ -427,6 +449,7 @@ fn run(Request { root, op }: Request, signal: Signal) -> Result<serde_json::Valu
     let mut result = json!(null);
     match op {
         Begin {
+            paged,
             step,
             world,
             chunk,
@@ -445,6 +468,7 @@ fn run(Request { root, op }: Request, signal: Signal) -> Result<serde_json::Valu
             }
             c.epoch = c.epoch.checked_add(1).context("epoch exhaustion")?;
             c.active = Some(Session {
+                paged,
                 step,
                 receipt_id: Some(receipt::session_id()?),
                 world,
@@ -506,7 +530,10 @@ fn run(Request { root, op }: Request, signal: Signal) -> Result<serde_json::Valu
         Commit { epoch, scrub } => {
             c.session(epoch)?;
             let session = c.active.take().context("closed epoch")?;
-            let root = commit(p, epoch, session, scrub)?;
+            let (root, paged) = commit(p, epoch, session, scrub)?;
+            if paged {
+                c.paged.insert(epoch);
+            }
             c.roots.insert(epoch, root);
             c.retained.insert(epoch);
         }
@@ -517,10 +544,17 @@ fn run(Request { root, op }: Request, signal: Signal) -> Result<serde_json::Valu
         Drop { epoch } => {
             ensure!(c.retained.remove(&epoch), "unknown epoch");
             c.roots.remove(&epoch);
+            c.paged.remove(&epoch);
             c.imports.retain(|_, e| *e != epoch);
         }
         Replicate { epoch, target } => {
-            return Ok(json!(replica::replicate(p, &target, &c.open(p, epoch)?)?));
+            return Ok(json!(replica::replicate(
+                p,
+                &target,
+                &c.open(p, epoch)?,
+                c.paged.contains(&epoch),
+                c.roots.get(&epoch)
+            )?));
         }
         Status => return Ok(json!(c)),
         Gc => return Ok(json!(collect(p, &c, false)?.0)),
@@ -555,9 +589,8 @@ fn run(Request { root, op }: Request, signal: Signal) -> Result<serde_json::Valu
                     "selected manifest changed"
                 );
             }
-            let m = c.open(p, epoch)?;
             fault("reading");
-            return Ok(json!(restore::restore(p, &m, &views)?));
+            return Ok(json!(restore::restore(p, &c, epoch, &views)?));
         }
     }
     save(p, "catalog", &c)?;

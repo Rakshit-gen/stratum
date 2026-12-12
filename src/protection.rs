@@ -114,6 +114,53 @@ pub fn encode(p: &Path, index: &Index, width: usize) -> Result<Protection> {
     Ok(Protection { width, pairs })
 }
 
+// The same ordering drives the compact P/Q format and paged recovery.
+pub fn ordered(index: &Index) -> Vec<(&str, u64)> {
+    unique(index).into_iter().map(|m| (m.hash, m.len)).collect()
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Stripe {
+    pub number: usize,
+    pub data: Vec<(String, u64)>,
+    pub pair: [String; 2],
+}
+impl Stripe {
+    pub fn recover(
+        &self,
+        p: &Path,
+        hash: &str,
+        spare: &mut Option<(String, Vec<u8>)>,
+    ) -> Result<(Vec<u8>, u64, u64)> {
+        let len = self.data.first().context("empty stripe")?.1;
+        ensure!(
+            self.data.len() <= 255
+                && len <= crate::plan::MAX
+                && self.data.iter().any(|(h, _)| h == hash),
+            "invalid recovery stripe"
+        );
+        let mut group = vec![];
+        for (h, n) in &self.data {
+            object(p, h)?;
+            ensure!(*n > 0 && *n <= len, "invalid recovery member");
+            group.push(Member {
+                hash: h,
+                len: *n,
+                prefix: "",
+            });
+        }
+        for (prefix, h) in PREFIXES.into_iter().zip(&self.pair) {
+            object(p, h)?;
+            group.push(Member {
+                hash: h,
+                len,
+                prefix,
+            });
+        }
+        recover_group(p, &group, hash, spare)
+    }
+}
+
 fn stripes(m: &Manifest) -> Vec<Vec<Member<'_>>> {
     let data = unique(&m.index);
     let Some(code) = &m.pq_v1 else {
@@ -241,6 +288,14 @@ pub fn recover(
                 .any(|item| item.prefix.is_empty() && item.hash == hash)
         })
         .context("missing stripe")?;
+    recover_group(p, group, hash, spare)
+}
+fn recover_group(
+    p: &Path,
+    group: &[Member<'_>],
+    hash: &str,
+    spare: &mut Option<(String, Vec<u8>)>,
+) -> Result<(Vec<u8>, u64, u64)> {
     *spare = None;
     let mut out = decode(p, group)?;
     let pos = out

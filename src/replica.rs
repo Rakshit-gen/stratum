@@ -20,7 +20,13 @@ fn fingerprint(m: &Manifest) -> Result<String> {
     Ok(digest(&serde_json::to_vec(m)?))
 }
 
-pub fn replicate(source: &Path, target: &Path, m: &Manifest) -> Result<Transfer> {
+pub fn replicate(
+    source: &Path,
+    target: &Path,
+    m: &Manifest,
+    paged: bool,
+    root: Option<&String>,
+) -> Result<Transfer> {
     let dir = File::open(target)?;
     ensure!(dir.metadata()?.is_dir(), "expected destination directory");
     ensure!(
@@ -41,13 +47,22 @@ pub fn replicate(source: &Path, target: &Path, m: &Manifest) -> Result<Transfer>
         empty
     };
     ensure!(c.active.is_none(), "destination has active workers");
-    let id = fingerprint(m)?;
+    let id = if paged {
+        root.context("missing paged identity")?.clone()
+    } else {
+        fingerprint(m)?
+    };
     let existing = c.imports.get(&id).copied();
     let epoch = if let Some(e) = existing {
-        ensure!(
-            fingerprint(&c.open(target, e)?)? == id,
-            "replica manifest mismatch"
-        );
+        let stored = c.open(target, e)?;
+        if paged {
+            ensure!(
+                c.paged.contains(&e) && c.roots.get(&e) == Some(&id),
+                "replica manifest mismatch"
+            );
+        } else {
+            ensure!(fingerprint(&stored)? == id, "replica manifest mismatch");
+        }
         e
     } else {
         c.epoch.checked_add(1).context("epoch exhaustion")?
@@ -87,7 +102,11 @@ pub fn replicate(source: &Path, target: &Path, m: &Manifest) -> Result<Transfer>
         if target.join(&name).try_exists()? {
             fs::remove_file(target.join(&name))?;
         }
-        let root = save(target, &name, m)?;
+        let root = crate::write_manifest(target, &name, m, paged)?;
+        ensure!(root == id, "replica serialization mismatch");
+        if paged {
+            c.paged.insert(epoch);
+        }
         c.roots.insert(epoch, root);
         fault("replica_ready");
         c.epoch = epoch;

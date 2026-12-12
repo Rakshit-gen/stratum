@@ -50,11 +50,39 @@ for DCP. This exercises the ordinary save and restore paths. It excludes
 the optional selection scan. The timings from separate runs do
 not isolate the cost of the additional checks.
 
+## Paged versus single-document manifests
+
+`make bench-pages` compares two Stratum epochs sharing the same payload
+objects. One forces the original JSON manifest and one forces SPG1. This
+is a metadata experiment separate from the DCP comparison. Each pair of
+restores alternates order. One warmup precedes 11 timed pairs. The single
+CPU process checks every output after timing. [Raw samples and byte counts](../bench/apple-m4-pages.json)
+include complete reads and reads of the final eight bytes.
+
+| Workload | JSON tail | SPG1 tail | JSON full | SPG1 full |
+| --- | ---: | ---: | ---: | ---: |
+| 8,192 references to one 16-byte chunk | 4.848 ms | 0.163 ms | 4.942 ms | 3.228 ms |
+| 256 unique 64 KiB chunks | 0.316 ms | 0.183 ms | 24.201 ms | 24.150 ms |
+| 1,024 named 64-byte tensors | 1.589 ms | 0.140 ms | 37.897 ms | 38.266 ms |
+
+The first case magnifies the cost of the index. It represents only 128 KiB
+of logical data. A tail read consumed 8,474 bytes of the 847,888-byte paged
+manifest. The JSON reader consumed all 812,398 bytes. The counts describe
+manifest bytes requested by the reader, excluding the catalog and filesystem
+readahead. The operating system cache was warm.
+
+For 16 MiB of unique data the full-read medians differed by just 0.05 ms.
+For 1,024 names, paging reduced the tail lookup to 7,009 metadata bytes
+while the complete paged file occupied 173,322 bytes against 149,603 bytes
+for JSON. The full read was slightly slower with paging. A page tree costs
+extra space and is most useful when a rank reads a small part of the index.
+
 ## A deliberately awkward read
 
-`make bench-window` saves a 1 GiB logical tensor built from two alternating
+The original `make bench-window` run saved a 1 GiB logical tensor built from two alternating
 4 MiB CPU buffers. Every logical byte goes through the snapshot queue.
-Deduplication leaves 8 MiB of unique payload and a 27,767 byte manifest.
+Deduplication left 8 MiB of unique payload and a 27,767 byte JSON manifest.
+The default format for this fixture is now paged.
 An 8 KiB request straddling the middle boundary verified 8 MiB, a 1024-fold
 read amplification. Saving large chunks reduces file count but can make
 small reads expensive.
@@ -95,14 +123,14 @@ to save. The test did not include a failed disk or a remote backup target.
 ## Correctness
 
 - `PROPTEST_CASES=3000 make test` passed two randomized dense-oracle checks,
-  a seek near the end of a virtual 1 PiB tensor, field arithmetic and randomized erasure checks, and 35 integration tests.
+  a seek near the end of a virtual 1 PiB tensor, field arithmetic and randomized erasure checks, and 46 integration tests.
   The virtual test checks arithmetic without allocating the tensor. The
   integration suite includes process death on both sides of a rank change,
   a same-length corruption before commit, and GC while a writer is paused.
 - Two Gloo workers train an 11 by 23 FP64 linear layer by input columns. They
   sum partial predictions, save at step 5 and continue to 12. Three new
   workers restore step 5 by output rows and repeat the remaining updates.
-  Before restart the test replicated step 5, dropped it from the source,
+  Before restart the test replicated the paged step-5 generation, dropped it from the source,
   ran GC and removed two data objects from the replica. Restore reconstructed
   both in memory. The test repaired and verified the replica after training.
   Each reads its ranges from the uninterrupted step-12 reference. Maximum
@@ -112,6 +140,11 @@ to save. The test did not include a failed disk or a remote backup target.
   with a different seed and loads the saved generator state. Its final state
   matched the uninterrupted reference byte for byte. Different reduction
   orders can change low bits.
+- The page tests cross multiple levels of the block and name trees. They
+  cover 64 deterministic byte flips, damaged footers, a coordinator exit
+  before the footer, mixed formats and reconstruction of a pair of missing
+  chunks by reading just their stripe. One test damages a leaf outside the
+  requested window. A disjoint read succeeds and a full scrub and GC fail.
 - The metadata regression suite swaps intact manifests, copies a receipt
   between independent stores, replays a fenced attempt and checks rollback
   after loss. It pauses staging before and after the copy to test in-place

@@ -155,7 +155,7 @@ stable-sort by decreasing length and divide into consecutive groups. This
 reduces padding. Updating a digest can change group membership when it
 changes deduplication or length. The pq_v1 manifest stores the width and
 two digests per group. Changing the grouping rule requires a new format.
-A degraded read currently rebuilds the membership table from the index.
+In the legacy JSON format a degraded read rebuilds the membership table from the index.
 This costs metadata time for each independent recovery.
 
 ## Binding metadata to its owner
@@ -192,3 +192,74 @@ The identifier is public. These checks cover accidental substitution
 and stale files. They cannot detect replay of a whole directory or replacement
 of the catalog together with its contents. For that case the launcher needs
 a previously trusted manifest digest outside the store.
+
+## Paged manifest invariants
+
+The flat reader parses and validates the global index even for a single
+eight-byte request. A warm local probe with 8,192 chunk descriptors took
+4.32 ms at the median and loaded an 812,398 byte JSON manifest. The new
+format has to preserve the existing commit and recovery guarantees.
+
+1. Keep one immutable manifest file per epoch. Write children before parents,
+   sync the complete file and its directory, then publish the epoch, format
+   and root digest together. No index side files can outlive their owner.
+2. A fixed-size footer locates a small root. The catalog authenticates the
+   root. Each parent authenticates the offset, size, height and digest of its
+   children. Check bounds and hashes before parsing any page.
+3. Use ordered trees for names and local byte offsets. A packed tile keeps
+   its own byte order. Skip unrelated names and blocks without changing
+   the tensor intersection algorithm or copying partial unchecked bytes.
+4. Selective reads attest only to the visited paths. Verification, selection,
+   GC, replication and repair must still walk the complete index. A failed
+   mark must stop GC before it removes anything.
+5. Replicas preserve the source encoding and digest. Legacy generations keep
+   their original reader. A damaged paged file must never fall back to JSON.
+
+### SPG1 file layout
+
+I kept the existing manifest filename and catalog transaction. A separate
+lookup file would need its own crash ordering, liveness rules and replica
+identity. The writer emits variable-length JSON pages in postorder to a
+buffered temporary file. Each link carries a byte offset, length, height and
+BLAKE3 digest. Children always precede their parents. The footer contains
+the root length as a little-endian u64 followed by four bytes spelling SPG1.
+
+The reader bounds the root length to 4 KiB before allocating. The catalog
+digest authenticates the root, including the length of the page area. The
+reader checks every child against its parent before following its links.
+A bad footer or missing catalog digest fails closed. These checks assume
+the catalog itself is trusted.
+
+| Tree | Key | Leaf |
+| --- | --- | --- |
+| Directory | Tensor name | Up to 16 tensor descriptors |
+| Block map | Byte offset in local storage order | Up to 32 ordered blocks |
+| Recovery | Stripe number | One stripe's member lengths, hashes and P/Q hashes |
+
+Each branch stores the minimum key of each of up to 32 children. Seek takes
+the last minimum no greater than the requested key. A tensor name still has
+to match exactly. A block leaf must cover the requested byte. Each paged
+lookup retains one branch per level. Each active scan holds one block leaf.
+When a requested interval crosses a leaf boundary, the next seek starts at
+the previous leaf's exclusive end. Destination offsets stay relative to the
+original intersection, including for column-to-row restores.
+
+A directory entry describes one tensor. A flat tensor with one block stores
+that block directly in the entry. The first implementation gave every small
+tensor separate descriptor and block pages. The links alone made the manifest
+for 1,024 small tensors grow to 429,437 bytes. Grouping descriptors and
+inlining single blocks reduced that cost. A tensor with more than eight
+rectangles gets its own descriptor page so its geometry doesn't burden
+unrelated lookups. All rectangles of a requested tensor are still loaded.
+
+A protected block leaf carries the stripe number of each block. If a payload
+is unavailable, the reader seeks the recovery tree and reconstructs from
+that stripe. Repeating member hashes here costs space, but avoids scanning
+all model hashes for one missing object. Reconstructed data must still match
+the hash in the block leaf.
+
+The writer, full verification and maintenance operations still materialize
+the complete index. The catalog also grows with retained epochs. Paging
+targets the worker restore path, where every rank used to pay the global
+index cost. A selective read deliberately cannot certify the health of an
+unvisited page.

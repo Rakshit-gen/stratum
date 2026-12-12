@@ -23,6 +23,7 @@ make test
 make bench
 make bench-reshard
 make bench-window
+make bench-pages
 make bench-recovery
 # Optional, with a nightly Rust toolchain
 cargo install cargo-fuzz --locked --root target/fuzz-tools
@@ -83,6 +84,24 @@ manifest fails verification even when its own checksum is valid. For a
 coordinated restart, rank zero can call `store.select()` and broadcast one
 epoch and digest. See [choosing a restart point](docs/recovery.md#choosing-a-restart-point)
 for the rollback policy and `expected_root` check.
+
+## Reading a small slice of a large checkpoint
+
+Stratum switches to a paged manifest at 128 tensor names or 256 block
+references. These are heuristics. Set `paged=True` or `paged=False` on
+`store.begin` to force either format. Existing JSON checkpoints remain
+readable, and replicas carry the source format and root digest.
+
+A worker restoring one range looks up the name, then walks only the block
+pages covering its intersections. If a chunk is missing, a third tree locates
+the parity group. The catalog authenticates the root and every visited page
+is checked before use. `restore` returns `manifest_pages` and `manifest_bytes`
+for paged reads, separately from verified payload bytes. Run `make bench-pages`
+to compare sparse and complete reads of identical data in both formats.
+
+A successful slice read can coexist with damage elsewhere in the file.
+Use `verify` for a complete check. The [format notes](docs/design.md#spg1-file-layout)
+explain the on-disk layout and memory costs.
 
 ## Switching the partition axis
 
@@ -218,7 +237,8 @@ Use the same engine version across processes. Existing flat manifests remain
 readable. Older writers can discard catalog digests during updates. Finish
 upgrading every process before writing to a store with the new format.
 
-Every reader loads the global metadata index. Tiny runs inflate it, repeated
-views can reread a block, and shifting shard boundaries can reduce deduplication.
+Commit and maintenance still load the global index. Paged readers load the
+geometry of requested tensors and keep a bounded path through block metadata.
+Repeated views can reread blocks. Shifting shard boundaries can reduce deduplication.
 The flat directory and exclusive metadata phase have only been tested locally.
 No GPU, network filesystem or power-cut results are implied.

@@ -31,7 +31,8 @@ if ticket is None:
 store.restore(ticket["epoch"], local_views, expected_root=ticket["root"])
 ```
 
-The root is the BLAKE3 digest of the serialized manifest. Passing it prevents
+The root is the BLAKE3 digest of the JSON manifest or the SPG1 root page.
+Passing it prevents
 a rank with the wrong store from silently loading a different checkpoint at
 the same epoch. It does not pin files between calls. If a generation is
 retired or damaged after selection, handle the error as a group. Do not let
@@ -79,6 +80,11 @@ $bin /data/run verify 7
   `repairable=true` because there is no unresolved loss.
 - `progress` examines an active epoch and scrubs its current rank receipts.
   Before commit, recovery uses [rank replacement](../README.md#replacing-one-worker).
+
+For paged checkpoints, a local restore verifies only the pages it visits.
+Audit, verification, selection and GC walk the complete manifest. A damaged
+metadata page stops that walk. Parity protects payload objects only. Use
+a separate replica if a manifest page fails its checksum.
 
 ## Repairing a retained epoch
 

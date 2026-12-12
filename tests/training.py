@@ -46,6 +46,7 @@ def worker(rank, world, path, rendezvous, restart_root):
                     128,
                     stripe_width=6 if epoch == 1 else None,
                     step=step,
+                    paged=epoch == 1,
                 )
                 == epoch
             )
@@ -88,6 +89,7 @@ def worker(rank, world, path, rendezvous, restart_root):
         else:
             assert torch.equal(rng.get_state(), random_state)
         if epoch == 1:
+            assert stats["manifest_pages"] > 0
             count = torch.tensor(stats.get("reconstructed", 0))
             dist.all_reduce(count)
             assert count.item() >= 2

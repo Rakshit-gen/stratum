@@ -93,20 +93,8 @@ pub fn save(root: &Path, name: &str, value: &impl Serialize) -> Result<String> {
 // Catalog updates and verified repairs use rename. A hard link elects one producer
 // even when two processes stage the same rank or identical content.
 pub fn publish(root: &Path, name: &str, data: &[u8], replace: bool) -> Result<()> {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
     let dest = root.join(name);
-    let (tmp, mut f) = loop {
-        let p = root.join(format!(
-            ".tmp-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        match File::create_new(&p) {
-            Ok(f) => break (p, f),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e.into()),
-        }
-    };
+    let (tmp, mut f) = temporary(root)?;
     let mid = data.len() / 2;
     f.write_all(&data[..mid])?;
     if name.len() == 64 {
@@ -137,4 +125,20 @@ pub fn publish(root: &Path, name: &str, data: &[u8], replace: bool) -> Result<()
         }
     }
     Ok(())
+}
+
+pub fn temporary(root: &Path) -> Result<(PathBuf, File)> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let p = root.join(format!(
+            ".tmp-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        match File::create_new(&p) {
+            Ok(f) => return Ok((p, f)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
 }

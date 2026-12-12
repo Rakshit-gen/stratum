@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, ops::Range};
 
 pub type Schema = BTreeMap<String, Spec>;
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Spec {
     pub shape: Vec<u64>,
     pub dtype: String,
@@ -70,7 +70,7 @@ impl View {
     }
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct Block {
     pub start: u64,
     pub len: u64,
