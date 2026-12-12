@@ -3,7 +3,7 @@
 import ctypes as C
 import json
 import sys
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import NamedTuple
 
@@ -11,9 +11,9 @@ _suffix = "dylib" if sys.platform == "darwin" else "so"
 _lib = C.CDLL(
     str(Path(__file__).resolve().parents[1] / f"target/release/libstratum.{_suffix}")
 )
-_callback = C.CFUNCTYPE(None)
-_lib.stratum.argtypes = [C.c_char_p, _callback]
-_lib.stratum.restype = C.c_void_p
+_callback = C.CFUNCTYPE(C.c_uint8, C.c_uint8)
+_lib.stratum_checked.argtypes = [C.c_char_p, _callback]
+_lib.stratum_checked.restype = C.c_void_p
 _lib.release.argtypes = [C.c_void_p]
 _lib.release.restype = None
 _pool = ThreadPoolExecutor(1)
@@ -55,9 +55,9 @@ class Store:
     def __init__(self, path):
         self.path = str(Path(path).resolve())
 
-    def _call(self, op, signal=lambda: None, **args):
+    def _call(self, op, signal=lambda _stage: 1, **args):
         request = json.dumps(dict(root=self.path, op=op, **args)).encode()
-        ptr = _lib.stratum(request, _callback(signal))
+        ptr = _lib.stratum_checked(request, _callback(signal))
         try:
             response = json.loads(C.string_at(ptr))
         finally:
@@ -66,25 +66,53 @@ class Store:
             raise RuntimeError(response["error"])
         return response["value"]
 
-    def begin(self, world, schema, chunk=4 << 20, *, stripe_width=None):
+    def begin(self, world, schema, chunk=4 << 20, *, stripe_width=None, step=None):
         return self._call(
-            "begin", world=world, schema=schema, chunk=chunk, stripe_width=stripe_width
+            "begin",
+            world=world,
+            schema=schema,
+            chunk=chunk,
+            stripe_width=stripe_width,
+            step=step,
         )
 
-    def snapshot(self, epoch, rank, views, *, attempt=0):
-        # Hold references even if the caller supplied a generator.
-        keep = tuple(views)
+    def snapshot(self, epoch, rank, views, *, attempt=0, step=None):
+        # Retain detached storage even if the caller rebinds a Parameter.
+        # Compare the original version counter as well as its pointer.
+        keep = tuple((name, offset, t) for name, offset, t in views)
         desc = [_view(*v) for v in keep]
+        owners = [
+            (t, t.detach(), None if t.is_inference() else t._version)
+            for _, _, t in keep
+        ]
         staged = Future()
 
-        def prepare(owners):
+        def check(copied):
+            try:
+                for (t, alias, version), view in zip(owners, desc):
+                    if version is not None and t._version != version:
+                        return 0
+                    if t.data_ptr() != view["ptr"] or alias.data_ptr() != view["ptr"]:
+                        return 0
+                    if t.numel() * t.element_size() != view["size"]:
+                        return 0
+                if copied:
+                    staged.set_result(None)
+                return 1
+            except BaseException:  # noqa: BLE001 - no exception may cross the C callback
+                return 0
+
+        def prepare():
+            if not staged.set_running_or_notify_cancel():
+                raise CancelledError()
             try:
                 self._call(
                     "prepare",
-                    lambda: staged.set_result(None),
+                    check,
                     epoch=epoch,
                     rank=rank,
                     attempt=attempt,
+                    step=step,
                     views=desc,
                 )
             except BaseException as exc:
@@ -92,17 +120,23 @@ class Store:
                     staged.set_exception(exc)
                 raise
 
-        done = _pool.submit(prepare, keep)
+        done = _pool.submit(prepare)
         done.add_done_callback(lambda f: staged.cancel() if f.cancelled() else None)
         return Snapshot(staged, done)
 
-    def restore(self, epoch, views):
+    def select(self):
+        """Scrub candidates newest first. Broadcast the result from one coordinator."""
+        return self._call("select")
+
+    def restore(self, epoch, views, *, expected_root=None):
         import torch
 
         keep = tuple(views)
         desc = [_view(*v) for v in keep]
         try:
-            return self._call("restore", epoch=epoch, views=desc)
+            return self._call(
+                "restore", epoch=epoch, views=desc, expected_root=expected_root
+            )
         finally:
             torch.autograd.graph.increment_version([t for _, _, t in keep])
 

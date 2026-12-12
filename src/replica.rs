@@ -87,7 +87,8 @@ pub fn replicate(source: &Path, target: &Path, m: &Manifest) -> Result<Transfer>
         if target.join(&name).try_exists()? {
             fs::remove_file(target.join(&name))?;
         }
-        save(target, &name, m)?;
+        let root = save(target, &name, m)?;
+        c.roots.insert(epoch, root);
         fault("replica_ready");
         c.epoch = epoch;
         c.retained.insert(epoch);

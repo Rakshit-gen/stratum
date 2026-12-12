@@ -157,3 +157,38 @@ changes deduplication or length. The pq_v1 manifest stores the width and
 two digests per group. Changing the grouping rule requires a new format.
 A degraded read currently rebuilds the membership table from the index.
 This costs metadata time for each independent recovery.
+
+## Binding metadata to its owner
+
+A checksum answers whether a file is intact. In a two-epoch test, copying
+manifest-1 over manifest-2 let verify(2) succeed and returned the weights
+from step 1. A similar mistake with an old rank receipt can cover the right
+range with the wrong payload. The checks below are required before switching
+the on-disk writer.
+
+1. New catalog entries pin the BLAKE3 digest of the exact manifest body
+   written before publication. Check this binding during every open, including
+   marking for GC, copying a replica and verifying a restore.
+2. New receipts carry a random session identifier plus epoch, rank and
+   attempt. Progress, commit and GC use the same identity check. When the
+   coordinator declares a training step, all workers must independently
+   report the same step, even when a rank owns no ranges.
+3. Keep old receipts readable only for sessions created by old writers.
+   Existing generations with no external digest cannot gain a trusted
+   identity retroactively. Expose their status to the reader.
+4. A queued PyTorch snapshot that observes a changed tensor before copying
+   or at the mutation fence must fail before publishing its rank receipt.
+   Version counters are a diagnostic. The caller still owns synchronization.
+
+The catalog is the trust boundary. A checksum stored beside a manifest
+cannot establish which epoch it belongs to. A digest in a separate atomic
+catalog update can. Commit and replication serialize the same Rust type so
+an absent optional field cannot change the digest during a copy. Replicas
+can have different epoch numbers and still identify the same manifest.
+
+Each new session draws 128 random bits from the OS. This distinguishes
+receipts from two unrelated directories with identical numeric counters.
+The identifier is public. These checks cover accidental substitution
+and stale files. They cannot detect replay of a whole directory or replacement
+of the catalog together with its contents. For that case the launcher needs
+a previously trusted manifest digest outside the store.

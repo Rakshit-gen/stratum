@@ -64,20 +64,31 @@ pub fn object(root: &Path, h: &str) -> Result<PathBuf> {
     Ok(root.join(h))
 }
 pub fn load<T: DeserializeOwned>(path: &Path) -> Result<T> {
+    load_bound(path, None)
+}
+pub fn load_bound<T: DeserializeOwned>(path: &Path, expected: Option<&String>) -> Result<T> {
     let d = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     ensure!(
         d.len() >= 64 && digest(&d[64..]).as_bytes() == &d[..64],
         "metadata checksum"
     );
+    if let Some(root) = expected {
+        ensure!(
+            root.as_bytes() == &d[..64],
+            "manifest digest mismatch for {}",
+            path.display()
+        );
+    }
     Ok(serde_json::from_slice(&d[64..])?)
 }
-pub fn save(root: &Path, name: &str, value: &impl Serialize) -> Result<()> {
+pub fn save(root: &Path, name: &str, value: &impl Serialize) -> Result<String> {
     let data = serde_json::to_vec(value)?;
-    let mut buf = digest(&data).into_bytes();
+    let hash = digest(&data);
+    let mut buf = hash.as_bytes().to_vec();
     buf.extend(data);
     publish(root, name, &buf, name == "catalog")?;
     sync(&File::open(root)?)?;
-    Ok(())
+    Ok(hash)
 }
 // Catalog updates and verified repairs use rename. A hard link elects one producer
 // even when two processes stage the same rank or identical content.

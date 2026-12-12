@@ -1,3 +1,5 @@
+mod receipt;
+use receipt::Worker;
 mod codec;
 mod disk;
 mod layout;
@@ -19,6 +21,8 @@ use std::{
 
 #[derive(Serialize, Deserialize)]
 struct Session {
+    receipt_id: Option<[u8; 16]>,
+    step: Option<u64>,
     world: u32,
     chunk: usize,
     schema: Schema,
@@ -27,30 +31,20 @@ struct Session {
     #[serde(default)]
     stripe_width: Option<usize>,
 }
-impl Session {
-    fn attempt(&self, rank: u32) -> Result<u64> {
-        ensure!(rank < self.world, "invalid rank");
-        Ok(self.attempts.get(&rank).copied().unwrap_or(0))
-    }
-    fn receipt(&self, e: u64, r: u32) -> Result<String> {
-        let attempt = self.attempt(r)?;
-        Ok(if attempt == 0 {
-            format!("rank-{e}-{r}")
-        } else {
-            format!("rank-{e}-{r}-{attempt}")
-        })
-    }
-}
 #[derive(Serialize, Deserialize, Default)]
 struct Catalog {
     epoch: u64,
     active: Option<Session>,
     retained: BTreeSet<u64>,
+    #[serde(default)]
+    roots: BTreeMap<u64, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     imports: BTreeMap<String, u64>,
 }
 #[derive(Serialize, Deserialize)]
 struct Manifest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    step: Option<u64>,
     schema: Schema,
     index: Index,
     #[serde(default)]
@@ -60,16 +54,15 @@ struct Manifest {
 #[serde(tag = "op", rename_all = "snake_case")]
 enum Op {
     Begin {
+        step: Option<u64>,
         world: u32,
         chunk: usize,
         schema: Schema,
         stripe_width: Option<usize>,
     },
     Prepare {
-        epoch: u64,
-        rank: u32,
-        #[serde(default)]
-        attempt: u64,
+        #[serde(flatten)]
+        worker: Worker,
         views: Vec<View>,
     },
     Replace {
@@ -93,7 +86,9 @@ enum Op {
     Drop {
         epoch: u64,
     },
+    Select,
     Restore {
+        expected_root: Option<String>,
         epoch: u64,
         views: Vec<View>,
     },
@@ -123,18 +118,67 @@ struct Request {
     #[serde(flatten)]
     op: Op,
 }
-type Signal = extern "C" fn();
+enum Signal {
+    Legacy(extern "C" fn()),
+    Checked(extern "C" fn(u8) -> u8),
+}
+impl Signal {
+    fn check(&self, staged: bool) -> Result<()> {
+        match self {
+            Self::Legacy(f) => {
+                if staged {
+                    f()
+                }
+            }
+            Self::Checked(f) => ensure!(f(u8::from(staged)) == 1, "source changed during snapshot"),
+        }
+        Ok(())
+    }
+}
 fn manifest(e: u64) -> String {
     format!("manifest-{e}")
 }
 impl Catalog {
+    // Selection is deliberately explicit. A normal restore must never jump
+    // to an older step, and a node-local choice is unsafe for a worker group.
+    fn select(&self, p: &Path) -> Result<serde_json::Value> {
+        use serde_json::json;
+        let mut rejected = Vec::new();
+        for &epoch in self.retained.iter().rev() {
+            let check = (|| -> Result<_> {
+                let root = self
+                    .roots
+                    .get(&epoch)
+                    .context("legacy generation has no catalog digest")?;
+                let m = self.open(p, epoch)?;
+                let report = protection::audit(p, &m)?;
+                ensure!(
+                    report.damaged.is_empty(),
+                    "damaged payload or parity, inspect audit"
+                );
+                Ok(json!({"epoch":epoch,"step":m.step,"root":root}))
+            })();
+            match check {
+                Ok(selected) => return Ok(json!({"selected":selected,"rejected":rejected})),
+                Err(err) => {
+                    if let Some(io) = err.downcast_ref::<std::io::Error>()
+                        && io.kind() != std::io::ErrorKind::NotFound
+                    {
+                        return Err(err);
+                    }
+                    rejected.push(json!({"epoch":epoch,"reason":format!("{err:#}")}));
+                }
+            }
+        }
+        Ok(json!({"selected":null,"rejected":rejected}))
+    }
     fn session(&self, e: u64) -> Result<&Session> {
         ensure!(self.epoch == e, "stale worker");
         self.active.as_ref().context("closed epoch")
     }
     fn open(&self, p: &Path, e: u64) -> Result<Manifest> {
         ensure!(self.retained.contains(&e), "uncommitted generation");
-        let m: Manifest = load(&p.join(manifest(e)))?;
+        let m: Manifest = load_bound(&p.join(manifest(e)), self.roots.get(&e))?;
         validate(&m.schema, &m.index)?;
         for b in m.index.values().flat_map(Partition::blocks) {
             object(p, &b.hash)?;
@@ -146,23 +190,25 @@ impl Catalog {
     }
 }
 
-fn prepare(
-    p: &Path,
-    e: u64,
-    r: u32,
-    attempt: u64,
-    s: &Session,
-    views: Vec<View>,
-    signal: Signal,
-) -> Result<()> {
-    ensure!(s.attempt(r)? == attempt, "stale rank attempt");
-    let name = s.receipt(e, r)?;
+fn prepare(p: &Path, worker: Worker, s: &Session, views: Vec<View>, signal: Signal) -> Result<()> {
+    ensure!(
+        s.attempt(worker.rank)? == worker.attempt,
+        "stale rank attempt"
+    );
+    ensure!(
+        s.step == worker.step,
+        "training step mismatch for rank {}",
+        worker.rank
+    );
+    let name = worker.name();
     ensure!(!p.join(&name).try_exists()?, "rank already prepared");
     let (tx, rx) = sync_channel::<(String, Vec<u8>)>(1);
     let mut index = Index::new();
     for v in &views {
         v.layout(&s.schema)?;
     }
+    fault("before_copy");
+    signal.check(false)?;
     std::thread::scope(|scope| -> Result<()> {
         let io = scope.spawn(move || -> Result<()> {
             for (hash, data) in rx {
@@ -213,12 +259,13 @@ fn prepare(
             insert(&mut index, v.name, part)?;
         }
         drop(tx);
-        signal();
+        fault("after_copy");
+        signal.check(true)?;
         io.join().map_err(|_| anyhow::anyhow!("writer panic"))??;
         Ok(())
     })?;
     fault("before_receipt");
-    save(p, &name, &index)
+    worker.publish(p, s, index)
 }
 
 fn check_payload(p: &Path, index: &Index, scrub: bool) -> Result<()> {
@@ -239,10 +286,10 @@ fn check_payload(p: &Path, index: &Index, scrub: bool) -> Result<()> {
     Ok(())
 }
 
-fn commit(p: &Path, e: u64, s: &Session, scrub: bool) -> Result<()> {
+fn commit(p: &Path, e: u64, s: Session, scrub: bool) -> Result<String> {
     let mut index = Index::new();
     for rank in 0..s.world {
-        let parts: Index = load(&p.join(s.receipt(e, rank)?))?;
+        let parts = s.worker(e, rank)?.read(p, &s)?;
         for (name, blocks) in parts {
             insert(&mut index, name, blocks)?;
         }
@@ -262,24 +309,20 @@ fn commit(p: &Path, e: u64, s: &Session, scrub: bool) -> Result<()> {
     if p.join(&name).try_exists()? {
         fs::remove_file(p.join(&name))?;
     }
-    #[derive(Serialize)]
-    struct Pending<'a> {
-        schema: &'a Schema,
-        index: Index,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pq_v1: Option<protection::Protection>,
-    }
-    save(
+    // Commit and replication must use the same serializer. Even an omitted
+    // optional field changes the digest pinned by the coordinator.
+    let root = save(
         p,
         &name,
-        &Pending {
-            schema: &s.schema,
+        &Manifest {
+            step: s.step,
+            schema: s.schema,
             index,
             pq_v1,
         },
     )?;
     fault("after_manifest");
-    Ok(())
+    Ok(root)
 }
 
 fn collect(p: &Path, c: &Catalog, dry: bool) -> Result<(usize, u64)> {
@@ -299,9 +342,10 @@ fn collect(p: &Path, c: &Catalog, dry: bool) -> Result<(usize, u64)> {
     }
     if let Some(s) = &c.active {
         for rank in 0..s.world {
-            let name = s.receipt(c.epoch, rank)?;
+            let worker = s.worker(c.epoch, rank)?;
+            let name = worker.name();
             if p.join(&name).try_exists()? {
-                let parts: Index = load(&p.join(&name))?;
+                let parts = worker.read(p, s)?;
                 live.insert(name);
                 live.extend(
                     parts
@@ -357,6 +401,7 @@ fn run(Request { root, op }: Request, signal: Signal) -> Result<serde_json::Valu
     if matches!(
         op,
         Prepare { .. }
+            | Select
             | Restore { .. }
             | Verify { .. }
             | Inspect { .. }
@@ -382,6 +427,7 @@ fn run(Request { root, op }: Request, signal: Signal) -> Result<serde_json::Valu
     let mut result = json!(null);
     match op {
         Begin {
+            step,
             world,
             chunk,
             schema,
@@ -399,6 +445,8 @@ fn run(Request { root, op }: Request, signal: Signal) -> Result<serde_json::Valu
             }
             c.epoch = c.epoch.checked_add(1).context("epoch exhaustion")?;
             c.active = Some(Session {
+                step,
+                receipt_id: Some(receipt::session_id()?),
                 world,
                 chunk,
                 schema,
@@ -412,9 +460,10 @@ fn run(Request { root, op }: Request, signal: Signal) -> Result<serde_json::Valu
             let mut prepared = vec![];
             let mut damaged = BTreeMap::new();
             for rank in 0..s.world {
-                let file = p.join(s.receipt(epoch, rank)?);
+                let worker = s.worker(epoch, rank)?;
+                let file = p.join(worker.name());
                 if file.try_exists()? {
-                    let check = load::<Index>(&file).and_then(|parts| {
+                    let check = worker.read(p, s).and_then(|parts| {
                         if scrub {
                             check_payload(p, &parts, true)?;
                         }
@@ -449,19 +498,17 @@ fn run(Request { root, op }: Request, signal: Signal) -> Result<serde_json::Valu
                 .insert(rank, next);
             result = json!(next);
         }
-        Prepare {
-            epoch,
-            rank,
-            attempt,
-            views,
-        } => {
-            prepare(p, epoch, rank, attempt, c.session(epoch)?, views, signal)?;
+        Prepare { worker, views } => {
+            let session = c.session(worker.epoch)?;
+            prepare(p, worker, session, views, signal)?;
             return Ok(result);
         }
         Commit { epoch, scrub } => {
-            commit(p, epoch, c.session(epoch)?, scrub)?;
+            c.session(epoch)?;
+            let session = c.active.take().context("closed epoch")?;
+            let root = commit(p, epoch, session, scrub)?;
+            c.roots.insert(epoch, root);
             c.retained.insert(epoch);
-            c.active = None;
         }
         Abort { epoch } => {
             c.session(epoch)?;
@@ -469,6 +516,7 @@ fn run(Request { root, op }: Request, signal: Signal) -> Result<serde_json::Valu
         }
         Drop { epoch } => {
             ensure!(c.retained.remove(&epoch), "unknown epoch");
+            c.roots.remove(&epoch);
             c.imports.retain(|_, e| *e != epoch);
         }
         Replicate { epoch, target } => {
@@ -495,7 +543,18 @@ fn run(Request { root, op }: Request, signal: Signal) -> Result<serde_json::Valu
             }
             return Ok(result);
         }
-        Restore { epoch, views } => {
+        Select => return c.select(p),
+        Restore {
+            epoch,
+            expected_root,
+            views,
+        } => {
+            if let Some(expected) = expected_root {
+                ensure!(
+                    c.roots.get(&epoch) == Some(&expected),
+                    "selected manifest changed"
+                );
+            }
             let m = c.open(p, epoch)?;
             fault("reading");
             return Ok(json!(restore::restore(p, &m, &views)?));
@@ -510,7 +569,22 @@ fn run(Request { root, op }: Request, signal: Signal) -> Result<serde_json::Valu
 /// immutable bytes until signal or exclusive writable bytes through restore.
 /// The signal callback must remain valid until return and must not reenter.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn stratum(input: *const c_char, signal: Signal) -> *mut c_char {
+pub unsafe extern "C" fn stratum(input: *const c_char, signal: extern "C" fn()) -> *mut c_char {
+    unsafe { dispatch(input, Signal::Legacy(signal)) }
+}
+
+/// # Safety
+/// Same pointer contract as stratum. The callback is called before copying
+/// (0) and after the last copy (1). Returning zero prevents publication.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stratum_checked(
+    input: *const c_char,
+    signal: extern "C" fn(u8) -> u8,
+) -> *mut c_char {
+    unsafe { dispatch(input, Signal::Checked(signal)) }
+}
+
+unsafe fn dispatch(input: *const c_char, signal: Signal) -> *mut c_char {
     let response = std::panic::catch_unwind(|| -> Result<_> {
         let req = serde_json::from_slice(unsafe { CStr::from_ptr(input) }.to_bytes())?;
         run(req, signal)
@@ -535,6 +609,7 @@ pub fn administer(root: PathBuf, args: &[String]) -> Result<serde_json::Value> {
     extern "C" fn noop() {}
     let op = match args {
         [cmd] if cmd == "status" => Status,
+        [cmd] if cmd == "select" => Select,
         [cmd] if cmd == "gc-plan" => GcPlan,
         [cmd] if cmd == "gc" => Gc,
         [cmd, e, path] if cmd == "replicate" => Replicate {
@@ -554,5 +629,5 @@ pub fn administer(root: PathBuf, args: &[String]) -> Result<serde_json::Value> {
         }
         _ => anyhow::bail!("invalid arguments, see stratum --help"),
     };
-    run(Request { root, op }, noop)
+    run(Request { root, op }, Signal::Legacy(noop))
 }

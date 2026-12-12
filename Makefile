@@ -13,6 +13,7 @@ test:
 	cargo build --release --locked --features faults
 	$(PYTHON) tests/failures.py
 	$(PYTHON) tests/recovery.py
+	$(PYTHON) tests/identity.py
 	cargo build --release --locked
 	$(PYTHON) tests/training.py
 

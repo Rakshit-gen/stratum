@@ -41,6 +41,15 @@ split. The reader verified exactly 24 MiB to return 24 MiB. Hashing, scratch
 copies and planning all contribute to the read path. The timing doesn't
 separate their costs. Five warm trials on a laptop give a local baseline.
 
+## Rerun with manifest and staging checks
+
+[The 48 MiB column-to-row rerun](../bench/apple-m4-bound-reshard.json) used
+the same local setup and input generation as the first matrix test. Median
+save and restore were 30.16 and 31.70 ms for Stratum and 22.45 and 17.93 ms
+for DCP. This exercises the ordinary save and restore paths. It excludes
+the optional selection scan. The timings from separate runs do
+not isolate the cost of the additional checks.
+
 ## A deliberately awkward read
 
 `make bench-window` saves a 1 GiB logical tensor built from two alternating
@@ -86,7 +95,7 @@ to save. The test did not include a failed disk or a remote backup target.
 ## Correctness
 
 - `PROPTEST_CASES=3000 make test` passed two randomized dense-oracle checks,
-  a seek near the end of a virtual 1 PiB tensor, field arithmetic and randomized erasure checks, and 28 integration tests.
+  a seek near the end of a virtual 1 PiB tensor, field arithmetic and randomized erasure checks, and 35 integration tests.
   The virtual test checks arithmetic without allocating the tensor. The
   integration suite includes process death on both sides of a rank change,
   a same-length corruption before commit, and GC while a writer is paused.
@@ -99,7 +108,15 @@ to save. The test did not include a failed disk or a remote backup target.
   Each reads its ranges from the uninterrupted step-12 reference. Maximum
   absolute weight difference was 1.11e-16. Adam moments and step passed with
   absolute and relative tolerance 1e-12. Inputs depend only on step and
-  column. Different reduction orders can change low bits.
+  column, with per-batch jitter from a CPU generator. The restart begins
+  with a different seed and loads the saved generator state. Its final state
+  matched the uninterrupted reference byte for byte. Different reduction
+  orders can change low bits.
+- The metadata regression suite swaps intact manifests, copies a receipt
+  between independent stores, replays a fenced attempt and checks rollback
+  after loss. It pauses staging before and after the copy to test in-place
+  mutations through aliases. A compatibility run built `2f31e20`, opened
+  its protected checkpoint and finished its pending epoch with the new reader.
 - A separate compatibility check built commit `c604f5c`, saved a flat 9 by 7
   tensor, then used the new reader to verify it, run GC and restore a 5 by 3
   rectangle starting at (2, 1). All values matched.

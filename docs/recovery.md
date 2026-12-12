@@ -5,6 +5,45 @@ its length or BLAKE3 check, a protected reader reconstructs it in memory,
 checks the result against the committed digest and copies the requested slice.
 Other readers still see the damaged file. Repair is a separate operation.
 
+## Choosing a restart point
+
+Run `target/release/stratum /data/run select` or call `store.select()` on one
+coordinator. It checks retained epochs in descending publication order, reads
+the full payload and parity of each candidate, and stops at the first clean
+generation. The result lists rejected epochs and reasons. If none qualify,
+`selected` is null. Treat permission and device errors as operator failures.
+They stop selection.
+
+Epoch order belongs to the store. Importing an older checkpoint can give
+it a newer epoch. Check the returned training step before deciding whether
+to resume. Reported steps are optional and come from the writers. They are
+independent of the optimizer counter stored as tensor data.
+
+Broadcast the same decision to all ranks. For a job that allows fallback
+to an earlier clean epoch, a Gloo restart can look like this.
+
+```python
+decision = [store.select() if dist.get_rank() == 0 else None]
+dist.broadcast_object_list(decision, src=0)
+ticket = decision[0]["selected"]
+if ticket is None:
+    raise RuntimeError(decision[0]["rejected"])
+store.restore(ticket["epoch"], local_views, expected_root=ticket["root"])
+```
+
+The root is the BLAKE3 digest of the serialized manifest. Passing it prevents
+a rank with the wrong store from silently loading a different checkpoint at
+the same epoch. It does not pin files between calls. If a generation is
+retired or damaged after selection, handle the error as a group. Do not let
+a single rank pick another epoch. The example assumes a working process
+group. Production launchers must handle failed collectives and timeouts.
+
+Ordinary restore always targets the requested epoch. Selection skips even
+repairable damage. An operator may prefer to repair the newest checkpoint
+or attempt a degraded read with a previously recorded root. Older manifests
+whose catalog has no digest remain available by explicit epoch. Inspect
+`status()["roots"]` for the bound epochs, keyed by decimal strings.
+
 ## Choosing protection
 
 Pass `stripe_width=8` to `Store.begin` to store two additional objects per

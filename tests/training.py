@@ -12,12 +12,14 @@ N, OUT = 23, 11
 SLOTS = ["exp_avg", "exp_avg_sq"]
 SCHEMA = {k: {"shape": [OUT, N], "dtype": "float64"} for k in ["weight", *SLOTS]}
 SCHEMA["step"] = {"shape": [], "dtype": "float32"}
+SCHEMA["rng"] = {"shape": list(torch.Generator().get_state().shape), "dtype": "uint8"}
 
 
-def worker(rank, world, path, rendezvous):
+def worker(rank, world, path, rendezvous, restart_root):
     torch.set_num_threads(1)
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=world)
     store = Store(path)
+    rng = torch.Generator().manual_seed(123 if world == 2 else 456)
     # Save input columns. Resume on output rows, so neither the layout
     # nor the reduction performed by the forward pass survives restart.
     left, right = (rank * N // world, (rank + 1) * N // world) if world == 2 else (0, N)
@@ -35,16 +37,23 @@ def worker(rank, world, path, rendezvous):
         return [("weight", origin, w)] + [(k, origin, slots[k]) for k in SLOTS]
 
     def save(epoch):
+        step = int(state["step"].item())
         if rank == 0:
             assert (
-                store.begin(world, SCHEMA, 32, stripe_width=6 if epoch == 1 else None)
+                store.begin(
+                    world,
+                    SCHEMA,
+                    128,
+                    stripe_width=6 if epoch == 1 else None,
+                    step=step,
+                )
                 == epoch
             )
         dist.barrier()
         parts = views(weight, state)
         if rank == 0:
-            parts.append(("step", 0, state["step"]))
-        job = store.snapshot(epoch, rank, parts)
+            parts.extend([("step", 0, state["step"]), ("rng", 0, rng.get_state())])
+        job = store.snapshot(epoch, rank, parts, step=step)
         job.prepared.result()
         dist.barrier()
         if rank == 0:
@@ -55,7 +64,29 @@ def worker(rank, world, path, rendezvous):
         slots.update({k: torch.empty_like(w) for k in SLOTS})
         slots["step"] = torch.empty(())
         reader = Store(path.parent / "replica") if epoch == 1 else store
-        stats = reader.restore(epoch, views(w, slots) + [("step", 0, slots["step"])])
+        # Rank zero chooses one generation for the whole group. The known
+        # damaged replica has a trusted root captured before deleting files.
+        selection = [None]
+        if rank == 0:
+            selection[0] = (
+                {"epoch": 1, "step": 5, "root": restart_root}
+                if epoch == 1
+                else reader.select()["selected"]
+            )
+        dist.broadcast_object_list(selection, src=0)
+        ticket = selection[0]
+        assert ticket["epoch"] == epoch
+        random_state = torch.empty_like(rng.get_state())
+        stats = reader.restore(
+            epoch,
+            views(w, slots) + [("step", 0, slots["step"]), ("rng", 0, random_state)],
+            expected_root=ticket["root"],
+        )
+        assert slots["step"].item() == ticket["step"]
+        if epoch == 1:
+            rng.set_state(random_state)
+        else:
+            assert torch.equal(rng.get_state(), random_state)
         if epoch == 1:
             count = torch.tensor(stats.get("reconstructed", 0))
             dist.all_reduce(count)
@@ -67,7 +98,10 @@ def worker(rank, world, path, rendezvous):
     for step in range(0 if world == 2 else 5, 12):
         opt.zero_grad()
         rows = torch.arange(8, dtype=torch.float64) + step * 8
-        x = torch.cos((rows[:, None] + 1) * (columns + 1) / 17)
+        # A replicated random batch perturbation consumes the same stream
+        # independently of the partition. Restart with a different initial seed.
+        jitter = torch.rand(8, generator=rng, dtype=torch.float64)
+        x = torch.cos((rows[:, None] + 1 + jitter[:, None]) * (columns + 1) / 17)
         local = x @ weight.T
         if world == 2:
             total = local.detach().clone()
@@ -101,13 +135,15 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         directory = Path(tmp) / "store"
         directory.mkdir()
+        restart_root = None
         for n in (2, 3):
             url = (Path(tmp) / f"init-{n}").as_uri()
-            mp.spawn(worker, (n, directory, url), nprocs=n)
+            mp.spawn(worker, (n, directory, url, restart_root), nprocs=n)
             if n == 2:
                 replica = directory.parent / "replica"
                 replica.mkdir()
                 source = Store(directory)
+                restart_root = source.status()["roots"]["1"]
                 source.replicate(1, replica)
                 source.drop(1)
                 source.gc()

@@ -49,12 +49,13 @@ from stratum import Store
 store = Store("/checkpoints/run-47")
 rank, world = dist.get_rank(), dist.get_world_size()
 schema = {"layer.weight": {"shape": [23], "dtype": "float32"}}
-token = [store.begin(world, schema) if rank == 0 else None]
+step = 120  # read this from the local training loop on each rank
+token = [store.begin(world, schema, step=step) if rank == 0 else None]
 dist.broadcast_object_list(token, src=0)
 epoch = token[0]
 lo, hi = rank * 23 // world, (rank + 1) * 23 // world
 weight = torch.arange(lo, hi, dtype=torch.float32)
-job = store.snapshot(epoch, rank, [("layer.weight", lo, weight)])
+job = store.snapshot(epoch, rank, [("layer.weight", lo, weight)], step=step)
 # Read-only computation may overlap the copies.
 job.staged.result()    # safe to mutate the source
 job.prepared.result()  # rank receipt is durable
@@ -64,6 +65,10 @@ if rank == 0:
 dist.barrier()
 ```
 
+The training step is optional. When set, each worker must supply the same
+value, including ranks with empty shards and replacement workers. The engine
+checks the reported number. It cannot infer the step from weight values.
+
 In the new group, use the committed epoch and recompute the bounds.
 
 ```python
@@ -72,6 +77,12 @@ lo, hi = rank * 23 // world, (rank + 1) * 23 // world
 weight = torch.empty(hi - lo)
 store.restore(epoch, [("layer.weight", lo, weight)])
 ```
+
+Every new commit records its manifest digest in the catalog. A swapped
+manifest fails verification even when its own checksum is valid. For a
+coordinated restart, rank zero can call `store.select()` and broadcast one
+epoch and digest. See [choosing a restart point](docs/recovery.md#choosing-a-restart-point)
+for the rollback policy and `expected_root` check.
 
 ## Switching the partition axis
 
@@ -117,7 +128,7 @@ report = store.progress(epoch, scrub=True)
 expected = report["attempts"].get("1", 0)
 token = store.replace(epoch, rank=1, expected=expected)
 # Send this token to the replacement along with the epoch.
-store.snapshot(epoch, 1, recovered_parts, attempt=token).prepared.result()
+store.snapshot(epoch, 1, recovered_parts, attempt=token, step=step).prepared.result()
 # Once all ranks have prepared, optionally verify payloads before publication.
 store.commit(epoch, scrub=True)
 ```
@@ -193,13 +204,19 @@ handle membership, broadcast and timeouts. There is one active epoch per store.
 
 Only dense contiguous native-endian CPU storage is supported. Keep storage
 alive and unchanged through staging, including aliases and buffers updated in
-forward. Keep restore destinations exclusive, disjoint and outside any active
+forward. The binding checks tensor addresses, sizes and available PyTorch
+version counters before and after copying. Inference tensors lack a version
+counter. Raw writes and some aliases can bypass it. Never race a write with
+a copy or reenter the store from a staging callback.
+
+Keep restore destinations exclusive, disjoint and outside any active
 autograd graph. The C ABI trusts local pointers. Never feed it external JSON.
 The binding handles tensors only. Save application counters, RNG state and
 sampler positions explicitly when needed. No automatic FSDP layout conversion.
 
 Use the same engine version across processes. Existing flat manifests remain
-readable. Older writers do not understand attempts, packed shards or parity.
+readable. Older writers can discard catalog digests during updates. Finish
+upgrading every process before writing to a store with the new format.
 
 Every reader loads the global metadata index. Tiny runs inflate it, repeated
 views can reread a block, and shifting shard boundaries can reduce deduplication.

@@ -5,7 +5,7 @@ fn main() -> Result<()> {
     let root = args.next().unwrap_or_default();
     if matches!(root.as_str(), "" | "-h" | "--help") {
         println!(
-            "stratum STORE status | gc-plan | gc
+            "stratum STORE status | select | gc-plan | gc
 stratum STORE inspect | progress | verify | audit | repair EPOCH
 stratum STORE replicate EPOCH DESTINATION
 
