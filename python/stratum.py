@@ -170,6 +170,9 @@ class Store:
     def replicate(self, epoch, target):
         return self._call("replicate", epoch=epoch, target=str(Path(target).resolve()))
 
+    def repair_from(self, epoch, peer):
+        return self._call("repair_from", epoch=epoch, peer=str(Path(peer).resolve()))
+
     def audit(self, epoch):
         return self._call("audit", epoch=epoch)
 

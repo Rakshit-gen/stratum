@@ -30,10 +30,14 @@ class Recovery(unittest.TestCase):
         self.copy = Store(self.dst)
         self.x = torch.arange(53, dtype=torch.uint8)
 
-    def prepare(self, width=4):
+    def prepare(self, width=4, *, paged=None):
         s = self.store
         epoch = s.begin(
-            1, {"x": {"shape": [len(self.x)], "dtype": "uint8"}}, 16, stripe_width=width
+            1,
+            {"x": {"shape": [len(self.x)], "dtype": "uint8"}},
+            16,
+            stripe_width=width,
+            paged=paged,
         )
         s.snapshot(epoch, 0, [("x", 0, self.x)]).prepared.result()
         return epoch
@@ -46,7 +50,7 @@ class Recovery(unittest.TestCase):
 
     def cli(self, *args, fault="", code=0):
         proc = subprocess.run(
-            [BIN, self.src, *args],
+            [BIN, self.src, *map(str, args)],
             env=dict(os.environ, STRATUM_FAULT=fault),
             capture_output=True,
             text=True,
@@ -138,6 +142,107 @@ class Recovery(unittest.TestCase):
         self.store.drop(2)
         self.store.gc()
         self.assertFalse(list(self.src.glob("pq1-*")))
+
+    def test_peer_loss_beyond_parity(self):
+        # The backup's first epoch is unrelated. Damage spans data, parity
+        # and the only local copy of the manifest.
+        self.copy.abort(self.copy.begin(1, {"other": {"shape": [1], "dtype": "uint8"}}))
+        self.store.commit(self.prepare(paged=True))
+        self.assertEqual(self.store.replicate(1, self.dst)["epoch"], 2)
+        catalog = (self.src / "catalog").read_bytes()
+        for f in payloads(self.src)[:3]:
+            f.unlink()
+        parity = next(self.src.glob("pq1-*"))
+        parity.write_bytes(bytes(16))
+        with self.assertRaisesRegex(RuntimeError, "unrecoverable"):
+            self.store.repair(1)
+        (self.src / "manifest-1").unlink()
+        for point in ["peer_object", "peer_manifest_ready", "peer_manifest_installed"]:
+            self.cli("repair-from", 1, self.dst, fault=point, code=77)
+            self.assertEqual((self.src / "catalog").read_bytes(), catalog)
+        report = self.store.repair_from(1, self.dst)
+        self.assertEqual(
+            report,
+            {
+                "peer_epoch": 2,
+                "repaired_objects": 0,
+                "repaired_bytes": 0,
+                "replaced_manifest": False,
+            },
+        )
+        self.store.gc()
+        self.store.verify(1)
+        self.check(self.store)
+        self.assertFalse((self.src / "manifest-1").samefile(self.dst / "manifest-2"))
+
+    def test_peer_complementary_damage(self):
+        self.store.commit(self.prepare())
+        self.store.replicate(1, self.dst)
+        good, bad = payloads(self.src)[:2]
+        (self.dst / good.name).unlink()
+        size = bad.stat().st_size
+        bad.write_bytes(bytes(size))
+        (self.src / "manifest-1").write_bytes(b"torn")
+        report = self.store.repair_from(1, self.dst)
+        self.assertTrue(report["replaced_manifest"])
+        self.assertEqual(report["repaired_objects"], 1)
+        self.assertEqual(report["repaired_bytes"], size)
+        self.check(self.store)
+        self.assertEqual(self.copy.repair_from(1, self.src)["repaired_objects"], 1)
+        self.copy.verify(1)
+
+    def test_peer_refuses_wrong_or_retired_root(self):
+        self.store.commit(self.prepare(paged=True))
+        self.copy.begin(
+            1, {"x": {"shape": [53], "dtype": "uint8"}}, 16, paged=True, stripe_width=4
+        )
+        self.copy.snapshot(1, 0, [("x", 0, self.x + 1)]).prepared.result()
+        self.copy.commit(1)
+        with self.assertRaisesRegex(RuntimeError, "matching retained root"):
+            self.store.repair_from(1, self.dst)
+        self.store.replicate(1, self.dst)
+        self.copy.drop(2)
+        with self.assertRaisesRegex(RuntimeError, "matching retained root"):
+            self.store.repair_from(1, self.dst)
+        with self.assertRaisesRegex(RuntimeError, "same store"):
+            self.store.repair_from(1, self.src)
+
+    def test_peer_bad_source(self):
+        import fcntl
+
+        self.store.commit(self.prepare(paged=True))
+        self.store.replicate(1, self.dst)
+        f = payloads(self.src)[0]
+        f.unlink()
+        fd = os.open(self.dst, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            with self.assertRaisesRegex(RuntimeError, "peer busy"):
+                self.store.repair_from(1, self.dst)
+        finally:
+            os.close(fd)
+        (self.dst / f.name).write_bytes(b"wrong")
+        with self.assertRaisesRegex(RuntimeError, "bad peer object"):
+            self.store.repair_from(1, self.dst)
+        self.assertFalse(f.exists())
+        (self.dst / "manifest-1").write_bytes(b"torn")
+        with self.assertRaises(RuntimeError):
+            self.store.repair_from(1, self.dst)
+        self.assertFalse(f.exists())
+
+    def test_replica_page_crash(self):
+        self.store.commit(self.prepare(paged=True))
+        self.cli("replicate", 1, self.dst, fault="replica_pages", code=77)
+        self.assertEqual(self.copy.status()["retained"], [])
+        self.copy.gc()
+        self.assertFalse((self.dst / "manifest-1").exists())
+        self.store.replicate(1, self.dst)
+        self.copy.verify(1)
+        (self.dst / "manifest-1").write_bytes(b"torn")
+        with self.assertRaises(RuntimeError):
+            self.store.replicate(1, self.dst)
+        self.assertTrue(self.copy.repair_from(1, self.src)["replaced_manifest"])
+        self.copy.verify(1)
 
     def test_replica_crashes(self):
         self.store.commit(self.prepare())

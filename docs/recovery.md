@@ -134,6 +134,34 @@ unavailable volume. An independent copy is useful only if the destination
 survives the failure. All automated tests here use two local directories.
 There is no network protocol, off-host durability claim or automatic failover.
 
+## Repair from a peer
+
+Suppose a stripe has lost three chunks, or a manifest page fails its
+checksum. If the local catalog still has the retained root, use a second
+store that retained the same generation.
+
+```sh
+$bin /data/run repair-from 7 /backup/run
+```
+
+The equivalent Python call is `store.repair_from(7, "/backup/run")`.
+The epoch argument is local. The returned `peer_epoch` can differ. The other
+fields count replaced data and parity files (`repaired_objects`), their
+total bytes (`repaired_bytes`) and whether the manifest was replaced
+(`replaced_manifest`). Metadata bytes are excluded.
+
+The donor must have a readable catalog and matching manifest. The local
+catalog must pin its digest. The operation holds the local exclusive lock
+and tries a shared lock on the peer. Retry if the peer is busy. Each local
+object is checked first, so a peer missing a different chunk can still
+help. If both stores lack a required object the operation fails. It does
+not combine partial stripes from the two stores.
+
+Verified replacements survive an interrupted run. Retry the same command
+to finish. The manifest is installed last and the local epoch is verified
+before success. Neither store changes epoch numbers. If the local catalog
+is gone, use the independent store directly.
+
 ## Interrupted index build
 
 Check the catalog before retrying. If the epoch is active, use

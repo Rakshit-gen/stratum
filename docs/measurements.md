@@ -152,13 +152,51 @@ Raw samples are [baseline](../bench/apple-m4-coordinator-9c3d332.json)
 and [streaming](../bench/apple-m4-coordinator-stream.json). Each pair gives
 elapsed milliseconds and peak RSS in bytes.
 
+## Protected checkpoints
+
+Run `STRATUM_BENCH_PROTECTED=1 make bench-coordinator`. This variant uses
+four logical ranks, width-eight P/Q and 256 distinct 16-byte chunks repeated
+in the same order. Each operation runs in a separate process. Each trial
+copies to an empty local directory. Both stores pass verification outside
+the timers as well. The source roots match across builds for both sizes.
+For the baseline, use the same script and environment with the release
+library and Python module built from `bbb3ebc`.
+
+Medians of three runs on the M4 with 65,536 references. RSS includes Python.
+
+| Operation | Previous ms | Current ms | Previous peak MiB | Current peak MiB |
+| --- | ---: | ---: | ---: | ---: |
+| Commit | 67.97 | 75.97 | 39.06 | 24.89 |
+| GC preview | 35.58 | 27.77 | 24.56 | 24.61 |
+| Replicate | 194.78 | 158.03 | 32.81 | 24.62 |
+| Inspect | 38.47 | 25.88 | 32.39 | 24.47 |
+| Verify | 1,632.43 | 35.12 | 24.55 | 24.52 |
+
+The largest gain came from moving payload checks into the stripe walk.
+The old verifier opened and hashed 65,536 data references. The stripe
+walk reads 256 distinct payloads and checks the metadata of every reference.
+The 46× difference here depends on repetition. An all-unique checkpoint
+still needs one data read per chunk and more space for the membership table.
+
+The second merge costs time. Commit was slower at both sizes. At 4,096
+references, replication also slowed from 126.69 to 152.75 ms. The trials
+were separate local runs and filesystem timing varied. These metadata
+measurements use tiny chunks and cannot predict training throughput.
+Raw samples include both sizes in the [previous build](../bench/apple-m4-protected-bbb3ebc.json)
+and [current build](../bench/apple-m4-protected-stream.json).
+
 ## Correctness
 
 - `PROPTEST_CASES=3000 make test` passed two randomized dense-oracle checks,
-  a seek near the end of a virtual 1 PiB tensor, field arithmetic and randomized erasure checks, a spill checksum test, and 54 integration tests.
+  a seek near the end of a virtual 1 PiB tensor, field arithmetic and randomized erasure checks, a spill checksum test, and 61 integration tests.
   The virtual test checks arithmetic without allocating the tensor. The
   integration suite includes process death on both sides of a rank change,
   a same-length corruption before commit, and GC while a writer is paused.
+- The replay test swaps two valid receipts with the same rank, session,
+  lengths and chunk set between protected passes. Commit rejects the changed
+  order. Peer repair tests remove three data objects, damage parity and delete
+  the manifest. They interrupt repair after an object replacement and on
+  either side of manifest installation. The catalog stays byte-identical.
 - Two Gloo workers train an 11 by 23 FP64 linear layer by input columns. They
   sum partial predictions, save at step 5 and continue to 12. Three new
   workers restore step 5 by output rows and repeat the remaining updates.

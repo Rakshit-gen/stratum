@@ -88,10 +88,26 @@ impl Protection {
 }
 
 pub fn encode(p: &Path, index: &Index, width: usize) -> Result<Protection> {
+    encode_members(p, &unique(index), width)
+}
+
+pub fn encode_ordered(p: &Path, ordered: &[(&str, u64)], width: usize) -> Result<Protection> {
+    let members: Vec<_> = ordered
+        .iter()
+        .map(|&(hash, len)| Member {
+            hash,
+            len,
+            prefix: "",
+        })
+        .collect();
+    encode_members(p, &members, width)
+}
+
+fn encode_members(p: &Path, members: &[Member<'_>], width: usize) -> Result<Protection> {
     valid_width(width)?;
     let mut pairs = vec![];
     let mut buf = Vec::new();
-    for stripe in unique(index).chunks(width) {
+    for stripe in members.chunks(width) {
         let mut code = Syndromes::new(stripe.len(), stripe[0].len as usize);
         for (i, m) in stripe.iter().enumerate() {
             ensure!(m.available(p, &mut buf)?, "bad chunk {}", m.hash);

@@ -44,6 +44,9 @@ impl Members {
                         *id == i && name == hash && len == size,
                         "invalid stripe membership"
                     );
+                    // Each digest occurs in exactly one stripe. Verify the
+                    // payload once even when thousands of leaves share it.
+                    visit(name, hash, *len)?;
                 }
                 let size = stripe.data[0].1;
                 for (prefix, hash) in protection::PREFIXES.into_iter().zip(stripe.pair) {
@@ -60,9 +63,25 @@ impl Members {
 }
 
 impl Pager {
-    pub fn scan(
+    pub fn scan(self, visit: impl FnMut(&str, &str, u64) -> Result<()>) -> Result<Option<u64>> {
+        self.traverse(visit, |_, _| {})
+    }
+
+    pub fn schema(self) -> Result<Schema> {
+        let mut schema = Schema::new();
+        self.traverse(
+            |_, _, _| Ok(()),
+            |name, spec| {
+                schema.insert(name.to_owned(), spec);
+            },
+        )?;
+        Ok(schema)
+    }
+
+    fn traverse(
         mut self,
         mut visit: impl FnMut(&str, &str, u64) -> Result<()>,
+        mut tensor: impl FnMut(&str, Spec),
     ) -> Result<Option<u64>> {
         let mut members = Members::default();
         let protected = self.root.parity.is_some();
@@ -91,8 +110,9 @@ impl Pager {
                             );
                             if protected {
                                 members.remember(b, leaf.stripes[i])?;
+                            } else {
+                                visit(&b.hash, &b.hash, b.len)?;
                             }
-                            visit(&b.hash, &b.hash, b.len)?;
                         }
                         Ok(next)
                     };
@@ -120,6 +140,7 @@ impl Pager {
                             |t, n| scan(&t.blocks, n),
                         )?,
                     }
+                    tensor(&name, spec);
                     prev = Some(name);
                 }
                 Ok(())

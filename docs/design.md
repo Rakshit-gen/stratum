@@ -182,8 +182,8 @@ the on-disk writer.
 
 The catalog is the trust boundary. A checksum stored beside a manifest
 cannot establish which epoch it belongs to. A digest in a separate atomic
-catalog update can. Commit and replication serialize the same Rust type so
-an absent optional field cannot change the digest during a copy. Replicas
+catalog update can. JSON replication uses the commit serializer. Paged replication copies
+the exact manifest bytes and authenticates the destination tree. Replicas
 can have different epoch numbers and still identify the same manifest.
 
 Each new session draws 128 random bits from the OS. This distinguishes
@@ -268,7 +268,7 @@ With 65,536 repeated references, a fresh coordinator process used about
 16-byte object. Reading each receipt into an Index and accumulating those
 indexes makes coordinator memory depend on the number of logical ranges.
 
-1. For unprotected flat shards, sort by schema ordinal and byte offset.
+1. For flat shards, sort by schema ordinal and byte offset.
    Bind the sorted stream to the same session, epoch, rank, attempt and
    training step as the original receipt. Authenticate the entire stream
    before any manifest becomes reachable. Empty ranks still participate.
@@ -280,15 +280,14 @@ indexes makes coordinator memory depend on the number of logical ranges.
 4. Sweep only after all retained pages and current receipts have been read
    successfully. A truncated stream or failed checksum at the last record
    must prevent both catalog publication and garbage collection.
-5. Keep the existing path for legacy receipts, rectangular writes and P/Q
-   construction. The global sort of distinct parity inputs needs a different
-   algorithm. Avoid implying this optimization covers that work.
+5. Keep the existing path for legacy receipts and rectangular writes.
+   P/Q needs the global order of distinct payloads before emitting a leaf.
 
 ### From sorted receipts to pages
 
 The worker already holds its own block list when it finishes staging. Sorting
-there avoids an external sort at commit. New sessions allow SFR1 for flat,
-unprotected receipts unless paging is explicitly disabled. A mixed cohort
+there avoids an external sort at commit. New sessions allow SFR1 for flat
+receipts unless paging is explicitly disabled. A mixed cohort
 can contain both SFR1 and JSON. The coordinator falls back to the in-memory
 writer if any rank uses JSON or the output is below the automatic paging
 threshold. An old active session keeps its original receipt format.
@@ -300,9 +299,9 @@ ordinal in the sorted schema, u32 byte length, u64 byte offset and 32 raw
 digest bytes. A final 32-byte BLAKE3 covers the header and all records.
 The file length determines the record count.
 
-Under the exclusive store lock each cursor reopens its receipt for 64
-records at a time. Keeping an open descriptor per rank was simpler but
-would make the process limit a hard cap on world size. A min-heap picks
+Under the exclusive store lock each cursor reads 64 records at a time.
+The first eight ranks can keep descriptors open across batches. Remaining
+ranks reopen on demand. This bounds file usage as world size grows. A min-heap picks
 the next range in O(log ranks). One running offset checks coverage.
 A bad trailer can surface after several leaves have been written. Those
 leaves are in an unpublished temporary file. The catalog stays unchanged.
@@ -318,8 +317,58 @@ amount of buffering per level. The coordinator also holds the schema,
 directory links, one cursor per worker and one payload buffer during scrub.
 
 Paged verification, checkpoint selection and GC walk the trees in order.
-Verification can read a repeated chunk more than once. GC records distinct
+Unprotected verification can reread a repeated chunk. GC records distinct
 filenames and visits current receipts before deleting anything. Protected
 scans retain distinct hashes to check stripe ordering and membership.
 Packed descriptors still include the geometry of every tile in the tensor.
-Replication, inspect, audit and repair still rebuild the full index.
+Audit and local parity repair still rebuild the full index.
+
+## Protected commit and replication invariants
+
+1. Stripe assignment depends on the first occurrence of each distinct digest
+   in tensor order. Preserve the stable descending length sort, including
+   ties across ranks and tensors. Reject conflicting lengths for a digest.
+2. Validate complete coverage and receipt checksums before encoding parity.
+   Keep the session locked through a second merge. Both passes must agree
+   on the receipt contents. Preserve the exact SPG1 bytes.
+3. A paged import must validate the destination manifest against the source
+   catalog root and verify every distinct object before publication. Keep
+   imported files independent of the source. Retrying after process death
+   must reuse valid objects and never expose a partial generation.
+4. Budget metadata by distinct objects, schema and worker count. A tensor
+   with many references to a few chunks should not require an allocation
+   per reference to protect or replicate it.
+
+### Why replay the receipts?
+
+SPG1 places recovery pages first. The last rank can supply a longer block
+that changes every stripe boundary. A one-pass writer would have to buffer
+the entire block index or change the format. Instead the first merge keeps
+one length and first-seen ordinal per digest. Sorting that table gives the
+same order as the original stable sort. Encoding reads and hashes each
+distinct payload. After syncing parity files the second merge looks up
+stripe numbers while emitting leaves. A digest over the ordered receipt
+digests must match across passes, even if the replacement stream would
+pass its own checksum and cover exactly the same bytes.
+
+The same table used to validate stripe membership during a protected scan
+also tells us when to read each payload. Visit the payload once at its
+stripe entry. Every reference still has its range, length and membership
+checked. The table can be large when every block is unique.
+
+Paged replication copies the manifest into an unretained epoch and scans
+that file against the source root before publishing. Crash recovery can
+discard this file without affecting any catalog entry. The replica keeps
+one inventory entry per distinct filename. A retry of a committed import
+checks both trees and all destination objects.
+
+### Repair from another store
+
+The local catalog is the trust anchor. Require a retained peer generation
+with the same pinned digest and format, irrespective of epoch or step.
+Hold the local exclusive lock and try the peer shared lock without waiting.
+Verify the peer inventory before accepting any replacement. Check local
+objects first and fetch only damaged or absent ones. Each replacement must
+be verified, synced and atomically renamed. Restore damaged metadata last.
+No catalog changes. A failed operation may leave a verified subset repaired.
+A successful retry must also sync renames observed from a prior attempt.

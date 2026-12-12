@@ -61,7 +61,6 @@ impl Worker {
         let name = self.name();
         if let Some(session) = s.receipt_id {
             if s.stream
-                && s.stripe_width.is_none()
                 && s.paged != Some(false)
                 && index
                     .values()

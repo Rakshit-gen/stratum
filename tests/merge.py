@@ -117,6 +117,35 @@ class Merge(unittest.TestCase):
             roots.add(self.s.status()["roots"][str(e)])
         self.assertEqual(len(roots), 1)
 
+    def test_protected_replay(self):
+        # This fixture's digest was recorded with the materializing writer
+        # in bbb3ebc. Interleave its blocks across ranks instead.
+        x = torch.arange(256, dtype=torch.uint8).repeat_interleave(16).repeat(16)
+        e = self.s.begin(
+            5,
+            {"x": {"shape": [len(x)], "dtype": "uint8"}},
+            16,
+            paged=True,
+            stripe_width=8,
+        )
+        for rank in range(5):
+            views = [
+                ("x", j, x[j : j + 16])
+                for j in reversed(range(rank * 16, len(x), 5 * 16))
+            ]
+            self.s.snapshot(e, rank, views).prepared.result()
+        for point in ("parity_written", "protected_replay", "merged_leaf"):
+            self.child("s.commit(1)", point)
+            self.assertFalse(self.s.status()["retained"])
+            self.s.gc()
+            self.assertFalse(list(self.root.glob("pq1-*")))
+        self.s.commit(e)
+        self.assertEqual(
+            self.s.status()["roots"]["1"],
+            "6bf46f8e228629046c1f2a8792927f05d68a39d06ab645f6fb4d52492bbad7d0",
+        )
+        self.check(e, x)
+
     def test_bad_trailer(self):
         x = torch.arange(16 * 257).to(torch.uint8)
         e = self.begin(1, len(x))

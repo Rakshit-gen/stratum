@@ -25,6 +25,7 @@ make bench-reshard
 make bench-window
 make bench-pages
 make bench-coordinator
+STRATUM_BENCH_PROTECTED=1 make bench-coordinator
 make bench-recovery
 # Optional, with a nightly Rust toolchain
 cargo install cargo-fuzz --locked --root target/fuzz-tools
@@ -185,6 +186,12 @@ destination keeps its own epoch numbers. The returned dictionary includes
 the destination epoch and the bytes copied or reused. Both stores must be on
 mounted filesystems with the required locking and sync behavior.
 
+If three members of one stripe are lost, or a manifest itself is damaged,
+use `store.repair_from(epoch, backup_directory)`. The local catalog must
+survive. The engine finds the matching digest in the backup, replaces
+damaged objects and verifies the local checkpoint. A matching training
+step alone is insufficient. See [peer repair](docs/recovery.md#repair-from-a-peer).
+
 The [Gloo test](tests/training.py) copies a protected checkpoint, retires
 the original, deletes two data files from the copy and resumes on a different
 number of workers before repairing the files. The [recovery guide](docs/recovery.md)
@@ -238,13 +245,14 @@ Use the same engine version across processes. Existing flat manifests remain
 readable. Older writers can discard catalog digests during updates. Finish
 upgrading every process before writing to a store with the new format.
 
-For paged commits of unprotected flat shards, the coordinator merges sorted
+For paged commits of flat shards, the coordinator merges sorted
 rank receipts 64 records at a time per rank. A large index spills links to
 temporary storage. Workers still sort local block metadata in memory.
-Rectangles, P/Q construction, legacy receipts, JSON manifests, replication,
-inspection, audit and repair use the full index. Paged verification and GC
-walk the pages. GC still tracks each distinct live file and protected scans
-track each distinct payload. See [coordinator measurements](docs/measurements.md#coordinator-memory).
+P/Q takes two passes and tracks distinct payloads. Paged inspection,
+replication, verification and GC walk the pages. Replication and GC track
+distinct files. Rectangular commits, legacy receipts, JSON manifests, audit
+and local parity repair still use the full index. See the
+[protected checkpoint measurements](docs/measurements.md#protected-checkpoints).
 
 Paged readers load the
 geometry of requested tensors and keep a bounded path through block metadata.

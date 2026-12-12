@@ -8,8 +8,10 @@ fn main() -> Result<()> {
             "stratum STORE status | select | gc-plan | gc
 stratum STORE inspect | progress | verify | audit | repair EPOCH
 stratum STORE replicate EPOCH DESTINATION
+stratum STORE repair-from EPOCH PEER
 
 audit reports damaged objects. verify exits nonzero on damage.
+repair-from uses a peer with the same pinned manifest digest.
 repair replaces recoverable objects. gc removes unreachable files.
 replicate writes an independent copy into an existing directory."
         );

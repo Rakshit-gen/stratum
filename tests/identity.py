@@ -5,6 +5,7 @@ import shutil
 import tempfile
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
@@ -142,6 +143,45 @@ class Identity(unittest.TestCase):
         self.assertTrue(torch.equal(self.x, out))
         replica.drop(2)
         self.assertNotIn("2", replica.status()["roots"])
+
+    def test_protected_passes_require_identical_receipts(self):
+        epoch = self.store.begin(1, SCHEMA, 16, stripe_width=4, paged=True)
+        self.snapshot(epoch)
+        receipt = self.root / "rank-1-0"
+        first = receipt.read_bytes()
+        receipt.unlink()
+        # Two individually authentic streams. Same lengths, identity and
+        # chunk set, different order. Simulate an out-of-band replacement.
+        self.x = self.x.roll(2)
+        self.snapshot(epoch)
+        second = receipt.read_bytes()
+        self.assertNotEqual(first, second)
+        receipt.write_bytes(first)
+        flag = self.root.parent / "paused"
+        with (
+            patch.dict(
+                os.environ, STRATUM_FAULT="protected_replay", STRATUM_PAUSE=str(flag)
+            ),
+            ThreadPoolExecutor(1) as pool,
+        ):
+            commit = pool.submit(self.store.commit, epoch)
+            try:
+                for _ in range(1000):
+                    if flag.exists():
+                        break
+                    self.assertFalse(commit.done())
+                    time.sleep(0.005)
+                else:
+                    self.fail("replay barrier not reached")
+                receipt.write_bytes(second)
+            finally:
+                flag.unlink(missing_ok=True)
+            with self.assertRaisesRegex(RuntimeError, "receipts changed"):
+                commit.result(timeout=10)
+        self.assertFalse(self.store.status()["retained"])
+        self.store.gc()
+        self.store.commit(epoch)
+        self.store.verify(epoch)
 
     def test_mutation_barriers(self):
         for point in ("before_copy", "after_copy", "before_receipt"):

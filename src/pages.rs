@@ -102,12 +102,12 @@ impl Writer {
         let Some(code) = &m.pq_v1 else {
             return Ok(None);
         };
+        self.stripes(code, &protection::ordered(&m.index))
+    }
+
+    fn stripes(&mut self, code: &Protection, ordered: &[(&str, u64)]) -> Result<Option<Parity>> {
         let mut entries = vec![];
-        for (number, (chunk, pair)) in protection::ordered(&m.index)
-            .chunks(code.width)
-            .zip(&code.pairs)
-            .enumerate()
-        {
+        for (number, (chunk, pair)) in ordered.chunks(code.width).zip(&code.pairs).enumerate() {
             let mut data = Vec::with_capacity(chunk.len());
             for &(hash, len) in chunk {
                 self.membership.insert(hash.to_owned(), number);
@@ -225,33 +225,77 @@ pub fn write(dir: &Path, name: &str, m: &Manifest) -> Result<String> {
     })
 }
 
+// The stripe pages precede the block leaves in SPG1. Collect only
+// first occurrences, then replay the pinned receipts to write the leaves.
+fn protect(
+    dir: &Path,
+    s: &Session,
+    width: usize,
+    mut merge: Merge,
+    writer: &mut Writer,
+) -> Result<(Option<Parity>, blake3::Hash)> {
+    let mut distinct = BTreeMap::new();
+    for (ordinal, (key, spec)) in s.schema.iter().enumerate() {
+        merge.tensor(ordinal, key, spec, |b| {
+            let seq = distinct.len();
+            let (len, _) = *distinct.entry(b.hash).or_insert((b.len, seq));
+            ensure!(len == b.len, "inconsistent chunk length");
+            Ok(())
+        })?;
+    }
+    let digest = merge.finish()?;
+    let mut data: Vec<_> = distinct.into_iter().collect();
+    data.sort_unstable_by_key(|(_, (len, seq))| (std::cmp::Reverse(*len), *seq));
+    let ordered: Vec<_> = data
+        .iter()
+        .map(|(hash, (len, _))| (hash.as_str(), *len))
+        .collect();
+    let code = protection::encode_ordered(dir, &ordered, width)?;
+    Ok((writer.stripes(&code, &ordered)?, digest))
+}
+
 pub fn write_merged(
     dir: &Path,
     name: &str,
+    epoch: u64,
     s: &Session,
     mut merge: Merge,
     scrub: bool,
 ) -> Result<String> {
     let mut scratch = Vec::new();
     publish_manifest(dir, name, s.step, |writer| {
+        let (parity, expected) = if let Some(width) = s.stripe_width {
+            let (code, digest) = protect(dir, s, width, merge, writer)?;
+            fault("protected_replay");
+            merge = Merge::open(dir, epoch, s)?.context("receipt format changed")?;
+            (code, Some(digest))
+        } else {
+            (None, None)
+        };
         let names = writer.build_directory(&s.schema, |writer, ordinal, key, spec| {
-            let (width, bytes) = (spec.width()?, spec.bytes()?);
-            let mut next = 0u64;
             let mut leaf = Leaf::default();
             let mut links = levels::Level::default();
-            while let Some(b) = merge.next_for(ordinal)? {
-                next = b.advance(key, next, width)?;
-                ensure!(next <= bytes, "invalid coverage for {key}");
-                crate::check_block(dir, &b, scrub, &mut scratch)?;
+            merge.tensor(ordinal, key, spec, |b| {
+                if parity.is_some() {
+                    leaf.stripes.push(
+                        *writer
+                            .membership
+                            .get(&b.hash)
+                            .context("missing stripe member")?,
+                    );
+                } else {
+                    crate::check_block(dir, &b, scrub, &mut scratch)?;
+                }
                 leaf.blocks.push(b);
                 if leaf.blocks.len() == FANOUT {
                     links.push(dir, (leaf.blocks[0].start, writer.page(&leaf, 0)?))?;
                     leaf.blocks.clear();
+                    leaf.stripes.clear();
                     fault("merged_leaf");
                 }
-            }
-            ensure!(next == bytes, "incomplete {key}");
-            if bytes == 0 {
+                Ok(())
+            })?;
+            if spec.bytes()? == 0 {
                 return Ok(Parts::Empty);
             }
             if leaf.blocks.len() == 1 && leaf.blocks[0].start == 0 {
@@ -262,8 +306,12 @@ pub fn write_merged(
             }
             Ok(Parts::Flat(links.finish(dir, writer)?))
         })?;
-        merge.finish()?;
-        Ok((names, None))
+        let actual = merge.finish()?;
+        ensure!(
+            expected.is_none_or(|d| d == actual),
+            "receipts changed during protected commit"
+        );
+        Ok((names, parity))
     })
 }
 

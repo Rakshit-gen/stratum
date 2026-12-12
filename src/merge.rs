@@ -19,6 +19,7 @@ use std::{
 const MAGIC: &[u8; 4] = b"SFR1";
 const SIZE: usize = 48;
 const BATCH: usize = 64;
+const PINNED_RANKS: u32 = 8;
 
 fn header(id: [u8; 16], w: &Worker) -> Vec<u8> {
     let mut v = MAGIC.to_vec();
@@ -86,6 +87,7 @@ impl Row {
 }
 
 pub struct Cursor {
+    file: Option<File>,
     path: PathBuf,
     offset: u64,
     remaining: u64,
@@ -127,7 +129,8 @@ impl Cursor {
         ensure!(bytes.is_multiple_of(SIZE as u64), "misaligned receipt");
         let mut hash = blake3::Hasher::new();
         hash.update(&actual);
-        let cursor = Self {
+        let mut cursor = Self {
+            file: None,
             path,
             offset,
             remaining: bytes / SIZE as u64,
@@ -138,6 +141,8 @@ impl Cursor {
         };
         if cursor.remaining == 0 {
             cursor.finish(&f)?;
+        } else if w.rank < PINNED_RANKS {
+            cursor.file = Some(f);
         }
         Ok(Some(cursor))
     }
@@ -154,9 +159,16 @@ impl Cursor {
     }
 
     fn refill(&mut self) -> Result<()> {
-        // The caller pins the session with the directory lock. Reopen for
-        // each batch so a large world never needs one file handle per rank.
-        let f = File::open(&self.path)?;
+        // The directory lock pins the session. Keep a fixed descriptor
+        // budget across ranks, reopening overflow streams per batch.
+        let reopened;
+        let f = match &self.file {
+            Some(file) => file,
+            None => {
+                reopened = File::open(&self.path)?;
+                &reopened
+            }
+        };
         let n = self.remaining.min(BATCH as u64) as usize;
         self.rows.resize(n, [0; SIZE]);
         f.read_exact_at(self.rows.as_flattened_mut(), self.offset)?;
@@ -165,7 +177,8 @@ impl Cursor {
         self.remaining -= n as u64;
         self.pos = 0;
         if self.remaining == 0 {
-            self.finish(&f)?;
+            self.finish(f)?;
+            self.file = None;
         }
         Ok(())
     }
@@ -202,7 +215,7 @@ pub struct Merge {
 
 impl Merge {
     pub fn open(p: &Path, epoch: u64, s: &Session) -> Result<Option<Self>> {
-        if s.stripe_width.is_some() || s.paged == Some(false) || s.receipt_id.is_none() {
+        if s.paged == Some(false) || s.receipt_id.is_none() {
             return Ok(None);
         }
         let mut cursors = vec![];
@@ -226,7 +239,7 @@ impl Merge {
         Ok(Some(Self { cursors, heap }))
     }
 
-    pub fn next_for(&mut self, tensor: usize) -> Result<Option<Block>> {
+    fn next_for(&mut self, tensor: usize) -> Result<Option<Block>> {
         if !self
             .heap
             .peek()
@@ -240,8 +253,31 @@ impl Merge {
         }
         Ok(Some(row.block()))
     }
-    pub fn finish(self) -> Result<()> {
-        ensure!(self.heap.is_empty(), "unknown tensor ordinal");
+    pub fn tensor(
+        &mut self,
+        ordinal: usize,
+        key: &str,
+        spec: &Spec,
+        mut visit: impl FnMut(Block) -> Result<()>,
+    ) -> Result<()> {
+        let (width, bytes) = (spec.width()?, spec.bytes()?);
+        let mut next = 0;
+        while let Some(b) = self.next_for(ordinal)? {
+            next = b.advance(key, next, width)?;
+            ensure!(next <= bytes, "invalid coverage for {key}");
+            visit(b)?;
+        }
+        ensure!(next == bytes, "incomplete {key}");
         Ok(())
+    }
+
+    // Bind both passes to the same ordered set of authenticated receipts.
+    pub fn finish(self) -> Result<blake3::Hash> {
+        ensure!(self.heap.is_empty(), "unknown tensor ordinal");
+        let mut digest = blake3::Hasher::new();
+        for cursor in self.cursors {
+            digest.update(cursor.hash.finalize().as_bytes());
+        }
+        Ok(digest.finalize())
     }
 }

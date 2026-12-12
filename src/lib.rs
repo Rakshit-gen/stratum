@@ -113,6 +113,10 @@ enum Op {
     Repair {
         epoch: u64,
     },
+    RepairFrom {
+        epoch: u64,
+        peer: PathBuf,
+    },
     Gc,
     GcPlan,
     Replicate {
@@ -326,7 +330,7 @@ fn commit(p: &Path, e: u64, s: Session, scrub: bool) -> Result<(String, bool)> {
         fs::remove_file(p.join(&name))?;
     }
     if let Some(merged) = merge::Merge::open(p, e, &s)? {
-        let root = pages::write_merged(p, &name, &s, merged, scrub)?;
+        let root = pages::write_merged(p, &name, e, &s, merged, scrub)?;
         fault("after_manifest");
         return Ok((root, true));
     }
@@ -580,13 +584,7 @@ fn run(Request { root, op }: Request, signal: Signal) -> Result<serde_json::Valu
             c.imports.retain(|_, e| *e != epoch);
         }
         Replicate { epoch, target } => {
-            return Ok(json!(replica::replicate(
-                p,
-                &target,
-                &c.open(p, epoch)?,
-                c.paged.contains(&epoch),
-                c.roots.get(&epoch)
-            )?));
+            return Ok(json!(replica::replicate(p, &target, &c, epoch)?));
         }
         Status => return Ok(json!(c)),
         Gc => return Ok(json!(collect(p, &c, false)?.0)),
@@ -595,7 +593,11 @@ fn run(Request { root, op }: Request, signal: Signal) -> Result<serde_json::Valu
             return Ok(json!({"files":files,"bytes":bytes}));
         }
         Audit { epoch } => return Ok(json!(protection::audit(p, &c.open(p, epoch)?)?)),
+        RepairFrom { epoch, peer } => return Ok(json!(replica::repair_from(p, &c, epoch, &peer)?)),
         Repair { epoch } => return Ok(json!(protection::repair(p, &c.open(p, epoch)?)?)),
+        Inspect { epoch } if c.paged.contains(&epoch) => {
+            return Ok(json!(c.pager(p, epoch)?.schema()?));
+        }
         Inspect { epoch } => return Ok(json!(c.open(p, epoch)?.schema)),
         Verify { epoch } => {
             c.verify(p, epoch)?;
@@ -669,6 +671,10 @@ pub fn administer(root: PathBuf, args: &[String]) -> Result<serde_json::Value> {
         [cmd] if cmd == "select" => Select,
         [cmd] if cmd == "gc-plan" => GcPlan,
         [cmd] if cmd == "gc" => Gc,
+        [cmd, e, path] if cmd == "repair-from" => RepairFrom {
+            epoch: e.parse()?,
+            peer: path.into(),
+        },
         [cmd, e, path] if cmd == "replicate" => Replicate {
             epoch: e.parse()?,
             target: path.into(),
